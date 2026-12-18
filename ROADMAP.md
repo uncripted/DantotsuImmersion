@@ -16,13 +16,13 @@ Fork of [itsmechinmoy/Dantotsu](https://github.com/itsmechinmoy/Dantotsu) integr
 
 ### Phase 2 — Core Japanese Immersion (Chimahon Port + Jimaku)
 - [x] **Jimaku API**: Auto-search & load Japanese subtitles from AniList ID / title + episode metadata, plus Jimaku provider tab in subtitle picker
-- [x] **Dictionary & Video Player Lookup**: Offline Yomitan ZIP dictionary importer + Japanese deinflector (with Jisho fallback), MPV `sub-text` lookup button + PixelCopy OCR fallback
+- [x] **Dictionary & Video Player Lookup**: Streaming Yomitan ZIP importer + smart Japanese word tokenizer/deinflector (with Jisho fallback), direct clickable subtitle overlay (tap snaps to full token, long-press exact char), and PixelCopy OCR fallback
 - [x] **Seamless Manga Reader**: Background auto-OCR text-region cache, single-tap bubble lookup, accidental-click protection on edge page-turn zones
-- [ ] **Review Checkpoint #2**
 
 ### Phase 3 — Extension Health Auto-Tester & Manual Anki Mining
-- [ ] **Extension Health Checker (SeAnime-style)**: Auto-probe installed extensions (search + media scrape + playable check) and badge working vs defunct/stale
-- [ ] **Manual Anki Mining**: One-tap export of sentence, clip/audio, screenshot, dictionary gloss, and Gemini API translation to Anki
+- [x] **Extension Health Checker (SeAnime-style)**: End-to-end auto-prober for installed Anime/Manga extensions (catalog -> episodes/chapters -> playable streams/pages) with live Working / Cloudflare / Broken badges and "Test all" button
+- [x] **Manual Anki Mining & Gemini API**: 1-tap "Mine" button on every dictionary match card with Gemini 2.5 Flash sentence translation and AnkiDroid ContentProvider / Intent / TSV clipboard export
+- [x] **Fork polish**: Fixed upstream 404 update nag on launch; defaulted Extension Installer to Private for fast installs
 - [ ] **Review Checkpoint #3**
 
 ### Phase 4 — asbplayer-Style Annotations & Auto-Mining

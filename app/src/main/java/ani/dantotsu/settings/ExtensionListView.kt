@@ -7,8 +7,10 @@ import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -39,10 +41,16 @@ class ExtensionListView(context: Context) {
     private var bannerClick: (() -> Unit)? = null
 
     private var updateAll by mutableStateOf<(() -> Unit)?>(null)
+    private var testAll by mutableStateOf<(() -> Unit)?>(null)
 
     /** Offers "Update all" when any of the listed extensions has an update. */
     fun setUpdateAll(pending: Int, onClick: () -> Unit) {
         updateAll = onClick.takeIf { pending > 0 }
+    }
+
+    /** Offers "Test all" for SeAnime-style extension health checking. */
+    fun setTestAll(visible: Boolean, onClick: () -> Unit) {
+        testAll = onClick.takeIf { visible }
     }
 
     fun setBanner(text: String?, onClick: (() -> Unit)?) {
@@ -65,15 +73,31 @@ class ExtensionListView(context: Context) {
                                 .padding(12.dp),
                         )
                     }
-                    updateAll?.let { onClick ->
-                        OutlinedButton(
-                            onClick = onClick,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primaryContainer),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            modifier = Modifier.align(Alignment.End).padding(top = 6.dp, bottom = 2.dp),
+                    if (updateAll != null || testAll != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                         ) {
-                            Text(stringResource(R.string.update_all), fontFamily = PoppinsFamily, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                            testAll?.let { onTest ->
+                                OutlinedButton(
+                                    onClick = onTest,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondaryContainer),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                ) {
+                                    Text(stringResource(R.string.immersion_test_all_extensions), fontFamily = PoppinsFamily, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                                }
+                            }
+                            updateAll?.let { onClick ->
+                                OutlinedButton(
+                                    onClick = onClick,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primaryContainer),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                ) {
+                                    Text(stringResource(R.string.update_all), fontFamily = PoppinsFamily, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                                }
+                            }
                         }
                     }
                     // Interop views are not clipped by their parent, so scrolled rows would draw over the button above.

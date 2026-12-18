@@ -257,22 +257,11 @@ object AppUpdater {
         }
     }
     private suspend fun fetchUpdateInfo(repo: String): Triple<String, String, Boolean>? {
-        val customUpdate = fetchFromCustomUpdater()
-        return if (customUpdate != null && isOutdated(customUpdate.second, BuildConfig.VERSION_NAME)) {
+        val customUpdate = fetchFromCustomUpdater() ?: return null
+        return if (isOutdated(customUpdate.second, BuildConfig.VERSION_NAME)) {
             Triple(customUpdate.first, customUpdate.second, true)
         } else {
-            val originalUpdate = try {
-                fetchFromGithub(repo, BuildConfig.DEBUG)
-            } catch (e: Exception) {
-                Logger.log("Github fetch failed, trying fallback: ${e.message}")
-                try {
-                    fetchFromFallback(BuildConfig.DEBUG)
-                } catch (e: Exception) {
-                    Logger.log("Fallback fetch failed: ${e.message}")
-                    null
-                }
-            } ?: return null
-            Triple(originalUpdate.first, originalUpdate.second, false)
+            null
         }
     }
 

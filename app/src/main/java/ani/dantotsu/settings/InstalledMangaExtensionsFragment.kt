@@ -23,7 +23,10 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import ani.dantotsu.R
+import ani.dantotsu.immersion.ExtensionHealthTester
 import ani.dantotsu.connections.crashlytics.CrashlyticsInterface
 import ani.dantotsu.others.LanguageMapper
 import ani.dantotsu.others.LanguageMapper.Companion.getLanguageName
@@ -121,6 +124,12 @@ class InstalledMangaExtensionsFragment : BaseInstalledExtensionsFragment(), Sear
                     mangaExtensionManager.installedExtensionsFlow.value.filter { it.hasUpdate }
                         .forEach { update(it.pkgName) { mangaExtensionManager.updateExtension(it) } }
                 }
+                binding.setTestAll(extensions.isNotEmpty()) {
+                    ExtensionHealthTester.testAllManga(mangaExtensionManager.installedExtensionsFlow.value, force = true)
+                }
+                if (PrefManager.getVal<Boolean>(PrefName.ImmersionExtensionAutoTest) && extensions.isNotEmpty()) {
+                    ExtensionHealthTester.testAllManga(extensions, force = false)
+                }
             }
         }
         return binding.root
@@ -181,12 +190,15 @@ class InstalledMangaExtensionsFragment : BaseInstalledExtensionsFragment(), Sear
             val repoBadge = if (!repo.isNullOrBlank()) "@$repo" else ""
             val versionText = listOf(lang, displayVersion, nsfw, repoBadge).filter { it.isNotBlank() }.joinToString(" ")
             holder.show {
+                val healthMap by ExtensionHealthTester.results.collectAsState()
                 InstalledExtensionRow(
                     name = extension.name, version = versionText, iconUrl = null, iconDrawable = extension.icon,
                     showIcon = !skipIcons, hasUpdate = extension.hasUpdate,
                     updating = extension.pkgName in updating,
                     onUpdate = { onUpdateClicked(extension) }, onDelete = { onUninstallClicked(extension) },
                     onSettings = { onSettingsClicked(extension) },
+                    health = healthMap[extension.pkgName],
+                    onRetest = { ExtensionHealthTester.testMangaExtension(extension, force = true) },
                 )
             }
         }

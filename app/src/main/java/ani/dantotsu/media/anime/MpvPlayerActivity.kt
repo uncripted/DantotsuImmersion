@@ -71,8 +71,18 @@ import ani.dantotsu.connections.subtitles.JimakuSubtitles
 import ani.dantotsu.connections.subtitles.OpenSubRestItem
 import ani.dantotsu.immersion.DictionaryLookupSheet
 import ani.dantotsu.immersion.ImmersionOcrHelper
+import ani.dantotsu.immersion.InteractiveSubtitleOverlay
+import ani.dantotsu.immersion.JapaneseLookupEngine
+import ani.dantotsu.ui.theme.DantotsuTheme
 import android.graphics.Bitmap
+import android.view.Gravity
 import android.view.PixelCopy
+import android.widget.FrameLayout
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import ani.dantotsu.connections.subtitles.StremioSub
 import ani.dantotsu.connections.subtitles.SubSourceSub
 import ani.dantotsu.connections.subtitles.WyzieSub
@@ -2087,19 +2097,54 @@ class MpvPlayerActivity : AppCompatActivity() {
             true
         }
         if (!PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLookupEnabled)) return
-        val parent = exoSubtitle.parent as? ViewGroup ?: return
-        val lookupBtn = ImageButton(this).apply {
-            layoutParams = exoSubtitle.layoutParams
-            setPadding(exoSubtitle.paddingLeft, exoSubtitle.paddingTop, exoSubtitle.paddingRight, exoSubtitle.paddingBottom)
-            background = exoSubtitle.background?.constantState?.newDrawable(resources)?.mutate()
-            setImageResource(R.drawable.ic_round_translate_24)
-            imageTintList = exoSubtitle.imageTintList
-            contentDescription = getString(R.string.immersion_lookup_title)
-            isFocusable = true
-            setOnClickListener { openSubtitleLookup() }
+
+        val overlay = ComposeView(this).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                DantotsuTheme {
+                    val liveSub by playerManager.mpvView.currentSubtitleText.collectAsState()
+                    val controlsShown by playerView.controllerVisibleFlow.collectAsState()
+                    InteractiveSubtitleOverlay(
+                        subtitleText = liveSub,
+                        controlsVisible = controlsShown,
+                        onTapCharacter = { charIdx ->
+                            openSubtitleLookupAt(liveSub, charIdx, exactChar = false)
+                        },
+                        onLongPressCharacter = { charIdx ->
+                            val exact = PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLongPressExact)
+                            openSubtitleLookupAt(liveSub, charIdx, exactChar = exact)
+                        },
+                    )
+                }
+            }
         }
-        val idx = parent.indexOfChild(exoSubtitle)
-        parent.addView(lookupBtn, (idx + 1).coerceAtMost(parent.childCount))
+        val params = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+        )
+        playerView.addView(overlay, params)
+        lifecycleScope.launch {
+            playerManager.mpvView.currentSubtitleText.collect { text ->
+                if (text.isNotBlank() && PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLookupEnabled)) {
+                    playerManager.mpvView.setNativeSubTransparentForOverlay(true)
+                }
+            }
+        }
+    }
+
+    private fun openSubtitleLookupAt(sentence: String, tappedIndex: Int, exactChar: Boolean) {
+        if (sentence.isBlank()) return
+        val wasPlaying = playerManager.isInitialized && playerManager.mpvView.isPlaying.value
+        if (wasPlaying) playerManager.pause()
+
+        val snap = !exactChar && PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleSnapToToken)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val (start, end) = JapaneseLookupEngine.resolveLookupSpan(this@MpvPlayerActivity, sentence, tappedIndex, snap)
+            withContext(Dispatchers.Main) {
+                showDictionaryLookup(sentence, start, if (snap) end else -1, wasPlaying)
+            }
+        }
     }
 
     fun openSubtitleLookup() {
@@ -2111,7 +2156,7 @@ class MpvPlayerActivity : AppCompatActivity() {
         } else ""
 
         if (liveSub.isNotEmpty()) {
-            showDictionaryLookup(liveSub, wasPlaying)
+            openSubtitleLookupAt(liveSub, 0, exactChar = false)
             return
         }
 
@@ -2130,7 +2175,7 @@ class MpvPlayerActivity : AppCompatActivity() {
                                 }
                                 withContext(Dispatchers.Main) {
                                     if (ocrText.isNotBlank()) {
-                                        showDictionaryLookup(ocrText, wasPlaying)
+                                        showDictionaryLookup(ocrText, 0, -1, wasPlaying)
                                     } else {
                                         if (wasPlaying) playerManager.play()
                                         snackString(getString(R.string.immersion_lookup_no_subtitle), this@MpvPlayerActivity)
@@ -2154,8 +2199,9 @@ class MpvPlayerActivity : AppCompatActivity() {
         snackString(getString(R.string.immersion_lookup_no_subtitle), this)
     }
 
-    private fun showDictionaryLookup(text: String, resumeOnDismiss: Boolean) {
-        DictionaryLookupSheet.newInstance(text).apply {
+    private fun showDictionaryLookup(text: String, startOffset: Int = 0, endOffset: Int = -1, resumeOnDismiss: Boolean) {
+        val title = runCatching { media.userPreferredName }.getOrNull()
+        DictionaryLookupSheet.newInstance(text, startOffset, endOffset, title).apply {
             onDismissCallback = { if (resumeOnDismiss) playerManager.play() }
         }.show(supportFragmentManager, "DictionaryLookupSheet")
     }

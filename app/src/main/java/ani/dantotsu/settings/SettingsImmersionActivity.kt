@@ -50,6 +50,21 @@ object ImmersionScreen : SettingsScreen(
                 title = R.string.immersion_subtitle_lookup,
                 summary = R.string.immersion_subtitle_lookup_desc,
                 icon = R.drawable.ic_round_translate_24,
+                refresh = true,
+            ),
+            switchRow(
+                key = PrefName.ImmersionSubtitleSnapToToken,
+                title = R.string.immersion_subtitle_snap_token,
+                summary = R.string.immersion_subtitle_snap_token_desc,
+                icon = R.drawable.ic_round_subtitles_24,
+                enabled = { PrefManager.getVal(PrefName.ImmersionSubtitleLookupEnabled) },
+            ),
+            switchRow(
+                key = PrefName.ImmersionSubtitleLongPressExact,
+                title = R.string.immersion_subtitle_long_press_exact,
+                summary = R.string.immersion_subtitle_long_press_exact_desc,
+                icon = R.drawable.ic_round_subtitles_24,
+                enabled = { PrefManager.getVal(PrefName.ImmersionSubtitleLookupEnabled) },
             ),
             switchRow(
                 key = PrefName.ImmersionSubtitleOcrEnabled,

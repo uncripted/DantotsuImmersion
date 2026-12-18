@@ -1008,6 +1008,18 @@ class MpvVideoView @JvmOverloads constructor(
         mpv?.setPropertyString("sub-visibility", if (visible) "yes" else "no")
     }
 
+    /** Hides MPV's native subtitle drawing via transparent colors while keeping sub-text events live. */
+    fun setNativeSubTransparentForOverlay(transparent: Boolean) {
+        if (!isInitialized || isShutdown.get()) return
+        val m = mpv ?: return
+        if (transparent) {
+            m.setPropertyString("sub-color", "0.000/0.000/0.000/0.000")
+            m.setPropertyString("sub-border-color", "0.000/0.000/0.000/0.000")
+            m.setPropertyString("sub-back-color", "0.000/0.000/0.000/0.000")
+            m.setPropertyString("sub-shadow-color", "0.000/0.000/0.000/0.000")
+        }
+    }
+
     fun getVideoWidth(): Int = _currentVideoTrack.value?.width ?: (mpv?.getPropertyInt("width") ?: 0)
     fun getVideoHeight(): Int = _currentVideoTrack.value?.height ?: (mpv?.getPropertyInt("height") ?: 0)
 

@@ -385,6 +385,8 @@ enum class PrefName(val data: Pref) {
     ImmersionJimakuEnabled(Pref(Location.General, Boolean::class, true)),
     ImmersionJimakuApiKey(Pref(Location.General, String::class, "")),
     ImmersionSubtitleLookupEnabled(Pref(Location.Player, Boolean::class, true)),
+    ImmersionSubtitleSnapToToken(Pref(Location.Player, Boolean::class, true)),
+    ImmersionSubtitleLongPressExact(Pref(Location.Player, Boolean::class, true)),
     ImmersionSubtitleOcrEnabled(Pref(Location.Player, Boolean::class, false)),
     ImmersionMangaAutoOcr(Pref(Location.General, Boolean::class, true)),
     ImmersionMangaSingleTapLookup(Pref(Location.General, Boolean::class, true)),

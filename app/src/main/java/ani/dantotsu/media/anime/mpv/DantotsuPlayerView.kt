@@ -24,6 +24,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -78,6 +81,8 @@ class DantotsuPlayerView @JvmOverloads constructor(
         get() = controllerView.isVisible
 
     private var visibilityListener: ControllerVisibilityListener? = null
+    private val _controllerVisibleFlow = MutableStateFlow(false)
+    val controllerVisibleFlow: StateFlow<Boolean> = _controllerVisibleFlow.asStateFlow()
     private val hideHandler = Handler(Looper.getMainLooper())
     private val hideRunnable = Runnable { hideController() }
     private var uiScope: CoroutineScope? = null
@@ -265,6 +270,7 @@ class DantotsuPlayerView @JvmOverloads constructor(
         controllerView.findViewById<View>(R.id.exo_timeline_cont)?.translationY = 0f
         if (!controllerView.isVisible) {
             controllerView.isVisible = true
+            _controllerVisibleFlow.value = true
             visibilityListener?.onVisibilityChanged(View.VISIBLE)
             onControllerShownChanged?.invoke(true)
         }
@@ -286,6 +292,7 @@ class DantotsuPlayerView @JvmOverloads constructor(
         cancelAutoHide()
         if (controllerView.isVisible) {
             controllerView.isVisible = false
+            _controllerVisibleFlow.value = false
             visibilityListener?.onVisibilityChanged(View.GONE)
             onControllerShownChanged?.invoke(false)
         }

@@ -3,12 +3,10 @@ package ani.dantotsu.immersion
 import android.content.DialogInterface
 import android.os.Bundle
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -31,24 +30,33 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ani.dantotsu.R
 import ani.dantotsu.copyToClipboard
+import ani.dantotsu.settings.saving.PrefManager
+import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.snackString
 import ani.dantotsu.ui.components.ComposeBottomSheetFragment
 import ani.dantotsu.ui.theme.PoppinsFamily
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Interactive single-tap Japanese dictionary lookup sheet for both anime subtitles and manga OCR text.
+ * Clean tokenized Japanese dictionary lookup & Anki mining sheet for anime subtitles and manga OCR.
+ * Tapping any word in the sentence snaps to the full token; long-pressing starts from that exact char.
  */
 class DictionaryLookupSheet : ComposeBottomSheetFragment() {
 
@@ -61,21 +69,35 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
         onDismissCallback?.invoke()
     }
 
-    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     override fun Content() {
         val context = LocalContext.current
+        val coroutineScope = rememberCoroutineScope()
         val sentence = arguments?.getString(ARG_SENTENCE).orEmpty()
-        val initialOffset = arguments?.getInt(ARG_OFFSET, 0) ?: 0
+        val initialStart = arguments?.getInt(ARG_START_OFFSET, 0) ?: 0
+        val initialEnd = arguments?.getInt(ARG_END_OFFSET, -1) ?: -1
+        val sourceTitle = arguments?.getString(ARG_SOURCE_TITLE)
 
-        var selectedOffset by remember(sentence) { mutableIntStateOf(initialOffset.coerceIn(0, (sentence.length - 1).coerceAtLeast(0))) }
+        var startOffset by remember(sentence) {
+            mutableIntStateOf(initialStart.coerceIn(0, (sentence.length - 1).coerceAtLeast(0)))
+        }
+        var endOffset by remember(sentence) {
+            mutableIntStateOf(if (initialEnd > initialStart) initialEnd.coerceAtMost(sentence.length) else -1)
+        }
         var loading by remember { mutableStateOf(true) }
         var matches by remember { mutableStateOf<List<LookupMatch>>(emptyList()) }
+        var miningKey by remember { mutableStateOf<String?>(null) }
 
-        LaunchedEffect(sentence, selectedOffset) {
+        LaunchedEffect(sentence, startOffset, endOffset) {
             loading = true
+            val resolvedEnd = if (endOffset > startOffset) endOffset else null
             matches = withContext(Dispatchers.IO) {
-                JapaneseLookupEngine.lookupAtOffset(context, sentence, selectedOffset)
+                JapaneseLookupEngine.lookupTokenOrOffset(context, sentence, startOffset, resolvedEnd)
+            }
+            // If we didn't have an explicit token end, highlight the matched surface length.
+            if (endOffset <= startOffset && matches.isNotEmpty()) {
+                val len = matches.first().matchedSurface.length.coerceAtLeast(1)
+                endOffset = (startOffset + len).coerceAtMost(sentence.length)
             }
             loading = false
         }
@@ -107,55 +129,76 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                             copyToClipboard(sentence, false)
                             snackString(getString(R.string.immersion_copied), activity)
                         }) {
-                            Text(
-                                text = getString(R.string.immersion_copy),
-                                fontFamily = PoppinsFamily,
-                            )
+                            Text(getString(R.string.immersion_copy), fontFamily = PoppinsFamily)
                         }
                         TextButton(onClick = {
                             DictionaryManagerSheet().show(parentFragmentManager, "DictionaryManagerSheet")
                         }) {
-                            Text(
-                                text = getString(R.string.immersion_dictionaries_short),
-                                fontFamily = PoppinsFamily,
-                            )
+                            Text(getString(R.string.immersion_dictionaries_short), fontFamily = PoppinsFamily)
                         }
                     }
                 }
 
-                // Tappable characters so switching words takes 1 tap.
+                // Natural inline sentence: tap any word to snap to its full token; long-press for exact char.
                 if (sentence.isNotBlank()) {
-                    FlowRow(
+                    var sentenceLayout by remember(sentence) { mutableStateOf<TextLayoutResult?>(null) }
+                    val highlightBg = MaterialTheme.colorScheme.primaryContainer
+                    val highlightFg = MaterialTheme.colorScheme.onPrimaryContainer
+                    val hlStart = startOffset.coerceIn(0, sentence.length)
+                    val hlEnd = (if (endOffset > hlStart) endOffset else (hlStart + 1)).coerceIn(hlStart, sentence.length)
+
+                    val annotated = remember(sentence, hlStart, hlEnd, highlightBg, highlightFg) {
+                        buildAnnotatedString {
+                            append(sentence)
+                            if (hlEnd > hlStart) {
+                                addStyle(
+                                    SpanStyle(
+                                        background = highlightBg,
+                                        color = highlightFg,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    hlStart,
+                                    hlEnd,
+                                )
+                            }
+                        }
+                    }
+
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                            .padding(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        sentence.forEachIndexed { idx, ch ->
-                            if (ch == '\n') return@forEachIndexed
-                            val isSelected = idx == selectedOffset
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(
-                                        if (isSelected) MaterialTheme.colorScheme.primaryContainer
-                                        else MaterialTheme.colorScheme.surfaceContainerHigh
-                                    )
-                                    .clickable { selectedOffset = idx }
-                                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = ch.toString(),
-                                    fontSize = 18.sp,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
-                                    else MaterialTheme.colorScheme.onSurface,
+                            .pointerInput(sentence) {
+                                detectTapGestures(
+                                    onTap = { pos ->
+                                        val tapped = sentenceLayout?.getOffsetForPosition(pos) ?: return@detectTapGestures
+                                        val snap = PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleSnapToToken)
+                                        coroutineScope.launch(Dispatchers.IO) {
+                                            val (s, e) = JapaneseLookupEngine.resolveLookupSpan(context, sentence, tapped, snap)
+                                            withContext(Dispatchers.Main) {
+                                                startOffset = s
+                                                endOffset = e
+                                            }
+                                        }
+                                    },
+                                    onLongPress = { pos ->
+                                        if (!PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLongPressExact)) return@detectTapGestures
+                                        val tapped = sentenceLayout?.getOffsetForPosition(pos) ?: return@detectTapGestures
+                                        startOffset = tapped.coerceIn(0, (sentence.length - 1).coerceAtLeast(0))
+                                        endOffset = -1
+                                    },
                                 )
                             }
-                        }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Text(
+                            text = annotated,
+                            fontSize = 18.sp,
+                            lineHeight = 26.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            onTextLayout = { sentenceLayout = it },
+                        )
                     }
                 }
 
@@ -194,8 +237,41 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                                 .heightIn(max = 360.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            itemsIndexed(matches, key = { idx, m -> "${idx}_${m.dictionaryTitle}_${m.term}_${m.reading}" }) { _, match ->
-                                MatchCard(match)
+                            itemsIndexed(matches, key = { idx, m -> "${idx}_${m.dictionaryTitle}_${m.term}_${m.reading}" }) { idx, match ->
+                                val itemKey = "${idx}_${match.term}"
+                                MatchCard(
+                                    match = match,
+                                    isMining = miningKey == itemKey,
+                                    onMine = {
+                                        if (miningKey != null) return@MatchCard
+                                        miningKey = itemKey
+                                        coroutineScope.launch(Dispatchers.IO) {
+                                            val translation = if (GeminiTranslator.isConfigured()) {
+                                                GeminiTranslator.translateSentence(sentence, match.term)
+                                            } else null
+                                            val outcome = AnkiDroidExporter.export(
+                                                context,
+                                                MinedCard(
+                                                    expression = match.term,
+                                                    reading = match.reading,
+                                                    meaning = match.glossaries.take(4).joinToString("; "),
+                                                    sentence = sentence,
+                                                    sentenceTranslation = translation,
+                                                    sourceTitle = sourceTitle,
+                                                ),
+                                            )
+                                            withContext(Dispatchers.Main) {
+                                                miningKey = null
+                                                val msg = when (outcome) {
+                                                    AnkiExportOutcome.ADDED_DIRECTLY -> getString(R.string.immersion_mined_ok)
+                                                    AnkiExportOutcome.OPENED_ANKIDROID_INTENT -> getString(R.string.immersion_mined_ok)
+                                                    AnkiExportOutcome.COPIED_TO_CLIPBOARD -> getString(R.string.immersion_mined_clipboard)
+                                                }
+                                                snackString(msg, activity)
+                                            }
+                                        }
+                                    },
+                                )
                             }
                         }
                     }
@@ -205,7 +281,11 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
     }
 
     @Composable
-    private fun MatchCard(match: LookupMatch) {
+    private fun MatchCard(
+        match: LookupMatch,
+        isMining: Boolean,
+        onMine: () -> Unit,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -218,39 +298,43 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Bottom,
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        Text(
+                            text = match.term,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (match.reading.isNotBlank() && match.reading != match.term) {
+                            Text(
+                                text = match.reading,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    Text(
+                        text = listOf(match.dictionaryTitle, match.tags).filter { it.isNotBlank() }.joinToString(" • "),
+                        fontSize = 11.sp,
+                        fontFamily = PoppinsFamily,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                FilledTonalButton(
+                    enabled = !isMining,
+                    onClick = onMine,
+                    shape = RoundedCornerShape(10.dp),
                 ) {
                     Text(
-                        text = match.term,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        text = if (isMining) getString(R.string.immersion_mining) else getString(R.string.immersion_mine),
+                        fontSize = 12.sp,
+                        fontFamily = PoppinsFamily,
                     )
-                    if (match.reading.isNotBlank() && match.reading != match.term) {
-                        Text(
-                            text = match.reading,
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
                 }
-                Text(
-                    text = match.dictionaryTitle,
-                    fontSize = 11.sp,
-                    fontFamily = PoppinsFamily,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (match.tags.isNotBlank()) {
-                Text(
-                    text = match.tags,
-                    fontSize = 11.sp,
-                    fontFamily = PoppinsFamily,
-                    color = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
             }
             HorizontalDivider(
                 modifier = Modifier.padding(vertical = 6.dp),
@@ -270,13 +354,22 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
 
     companion object {
         private const val ARG_SENTENCE = "sentence"
-        private const val ARG_OFFSET = "offset"
+        private const val ARG_START_OFFSET = "start_offset"
+        private const val ARG_END_OFFSET = "end_offset"
+        private const val ARG_SOURCE_TITLE = "source_title"
 
-        fun newInstance(sentence: String, offset: Int = 0): DictionaryLookupSheet =
+        fun newInstance(
+            sentence: String,
+            startOffset: Int = 0,
+            endOffset: Int = -1,
+            sourceTitle: String? = null,
+        ): DictionaryLookupSheet =
             DictionaryLookupSheet().apply {
                 arguments = Bundle().apply {
                     putString(ARG_SENTENCE, sentence)
-                    putInt(ARG_OFFSET, offset)
+                    putInt(ARG_START_OFFSET, startOffset)
+                    putInt(ARG_END_OFFSET, endOffset)
+                    if (!sourceTitle.isNullOrBlank()) putString(ARG_SOURCE_TITLE, sourceTitle)
                 }
             }
     }

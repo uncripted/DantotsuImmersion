@@ -1820,4 +1820,17 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="immersion_dict_importing">Importing dictionary…</string>
     <string name="immersion_dict_empty">No offline Yomitan dictionaries imported yet. Online Jisho fallback is active until you import a ZIP dictionary.</string>
     <string name="immersion_dict_delete">Delete dictionary</string>
+    <string name="immersion_subtitle_snap_token">Smart word snapping on tap</string>
+    <string name="immersion_subtitle_snap_token_desc">Tapping any character inside a word automatically selects the full word token</string>
+    <string name="immersion_subtitle_long_press_exact">Long-press for exact character lookup</string>
+    <string name="immersion_subtitle_long_press_exact_desc">Long-press a character in a subtitle to look up starting from that exact position</string>
+    <string name="immersion_mine">Mine</string>
+    <string name="immersion_mining">Mining…</string>
+    <string name="immersion_mined_ok">Mined to Anki</string>
+    <string name="immersion_mined_clipboard">AnkiDroid not found — card copied to clipboard</string>
+    <string name="immersion_test_all_extensions">Test all</string>
+    <string name="immersion_ext_working">Working</string>
+    <string name="immersion_ext_cloudflare">Cloudflare</string>
+    <string name="immersion_ext_broken">Broken</string>
+    <string name="immersion_ext_testing">Testing…</string>
 </resources>
