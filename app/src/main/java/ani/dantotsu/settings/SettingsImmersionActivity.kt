@@ -427,6 +427,7 @@ object ImmersionScreen : SettingsScreen(
         ctx.getString(R.string.immersion_ocr_engine_enhanced),
         ctx.getString(R.string.immersion_ocr_engine_gemini_flash),
         ctx.getString(R.string.immersion_ocr_engine_gemini_lite),
+        ctx.getString(R.string.immersion_ocr_engine_google_lens),
     )
 
     private val nyaaCacheLimitChoices = listOf(

@@ -1919,13 +1919,14 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="check_for_updates_now">Check for updates now</string>
     <string name="check_for_updates_now_desc">Download and install the latest DantotsuImmersion release</string>
     <string name="immersion_manga_ocr_engine">Manga OCR engine</string>
-    <string name="immersion_manga_ocr_engine_desc">Choose between fast ML Kit, upscaled crop + dictionary fix, or Gemini Vision</string>
+    <string name="immersion_manga_ocr_engine_desc">Choose between fast ML Kit, upscaled crop + dictionary fix, Gemini Vision or Google Lens</string>
     <string name="immersion_subtitle_ocr_engine">Subtitle OCR fallback engine</string>
     <string name="immersion_subtitle_ocr_engine_desc">OCR model used when reading hardcoded or image-based anime subtitles</string>
     <string name="immersion_ocr_engine_mlkit">Standard ML Kit (Fastest)</string>
     <string name="immersion_ocr_engine_enhanced">Enhanced Crop + Dictionary Fix (Offline)</string>
     <string name="immersion_ocr_engine_gemini_flash">Gemini 3.8 Flash Vision (Best Accuracy)</string>
     <string name="immersion_ocr_engine_gemini_lite">Gemini 3.5 Flash-Lite Vision (Faster Online)</string>
+    <string name="immersion_ocr_engine_google_lens">Google Lens (Online, no key, unofficial)</string>
     <string name="reader_gemini_vision_ocr">Use Gemini Vision OCR (online)</string>
     <string name="immersion_freq_dictionaries">Frequency dictionaries</string>
     <string name="immersion_freq_dictionaries_desc">Import Yomitan frequency ZIPs (JPDB, Innocent, BCCWJ) for rarity badges, Kiku FreqSort &amp; Auto-Mine cap</string>

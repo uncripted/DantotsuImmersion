@@ -103,6 +103,7 @@ object ImmersionOcrHelper {
     const val ENGINE_ENHANCED_CROP = 1
     const val ENGINE_GEMINI_FLASH = 2
     const val ENGINE_GEMINI_FLASH_LITE = 3
+    const val ENGINE_GOOGLE_LENS = 4
 
     /**
      * Refines a tapped manga speech bubble using the user's selected [PrefName.ImmersionMangaOcrEngine]:
@@ -135,6 +136,24 @@ object ImmersionOcrHelper {
         }.getOrNull() ?: return@withContext bubble.mainText
 
         try {
+            // Google Lens on the cropped bubble. Lens's own text order is not used: its line boxes
+            // go through the same manga layout code as ML Kit (columns right-to-left, furigana
+            // split off by size), so vertical bubbles and ruby are handled the same way.
+            if (engine == ENGINE_GOOGLE_LENS) {
+                val lensInput = buildEnhancedOcrCrop(rawCrop, minShortSide = 480, maxLongSide = 1600, contrast = 1f, grayscale = false)
+                try {
+                    val lines = GoogleLensOcr.recognize(lensInput)
+                    val lensBubble = lines?.let { bubbleFromLensLines(it, filterFurigana, bubble.isVertical) }
+                    val lensText = lensBubble?.mainText?.trim().orEmpty()
+                    if (lensText.isNotEmpty()) {
+                        Logger.log("MangaOCR: Google Lens refined '${bubble.mainText}' -> '$lensText'")
+                        return@withContext lensText
+                    }
+                } finally {
+                    if (lensInput !== rawCrop) lensInput.recycle()
+                }
+            }
+
             // Option 2: Gemini Vision on the tiny cropped speech bubble
             if (engine == ENGINE_GEMINI_FLASH || engine == ENGINE_GEMINI_FLASH_LITE) {
                 if (GeminiTranslator.hasApiKey()) {
@@ -216,6 +235,17 @@ object ImmersionOcrHelper {
                         Logger.log("SubtitleOCR: Gemini ($model) -> '$geminiText'")
                         return@withContext geminiText
                     }
+                }
+            }
+
+            if (engine == ENGINE_GOOGLE_LENS) {
+                val lensText = GoogleLensOcr.recognize(cropped)
+                    ?.sortedBy { it.rect.top }
+                    ?.joinToString(" ") { it.text }
+                    ?.trim()
+                if (!lensText.isNullOrBlank()) {
+                    Logger.log("SubtitleOCR: Google Lens -> '$lensText'")
+                    return@withContext lensText
                 }
             }
 
@@ -618,6 +648,25 @@ object ImmersionOcrHelper {
      * Merges line fragments that share a column (vertical) or row (horizontal) and returns the
      * glyphs of each, in reading order: columns right-to-left, rows top-to-bottom.
      */
+    /**
+     * Turns Google Lens lines from a single-bubble crop into a [MangaOcrBubble] using the same
+     * reading-order and furigana logic as ML Kit, ignoring the order Lens returned them in.
+     */
+    private fun bubbleFromLensLines(
+        lines: List<GoogleLensOcr.LensLine>,
+        filterFurigana: Boolean,
+        forceVertical: Boolean?,
+    ): MangaOcrBubble? {
+        val rawLines = lines.mapNotNull { line ->
+            val vertical = line.rect.height() > line.rect.width() * 1.15f
+            val glyphs = mutableListOf<RawGlyph>()
+            for (word in line.words) appendInterpolatedGlyphs(glyphs, word.text, word.rect, vertical)
+            if (glyphs.isEmpty()) null else RawLine(text = line.text, rect = Rect(line.rect), glyphs = glyphs)
+        }
+        if (rawLines.isEmpty()) return null
+        return assembleBubble(rawLines, filterFurigana, forceVertical)
+    }
+
     private fun groupIntoReadingTracks(lines: List<RawLine>, isVertical: Boolean): List<List<RawGlyph>> {
         class Track(var start: Int, var end: Int, val glyphs: MutableList<RawGlyph>)
 

@@ -258,8 +258,8 @@ class ReaderSettingsDialogFragment : ComposeBottomSheetFragment() {
         }
         var geminiVisionOcr by remember {
             mutableStateOf(
-                PrefManager.getVal<Int>(PrefName.ImmersionMangaOcrEngine) >=
-                    ani.dantotsu.immersion.ImmersionOcrHelper.ENGINE_GEMINI_FLASH
+                PrefManager.getVal<Int>(PrefName.ImmersionMangaOcrEngine) in
+                    ani.dantotsu.immersion.ImmersionOcrHelper.ENGINE_GEMINI_FLASH..ani.dantotsu.immersion.ImmersionOcrHelper.ENGINE_GEMINI_FLASH_LITE
             )
         }
         SwitchLine(stringResource(R.string.reader_onclick_ocr), R.drawable.ic_round_translate_24, onClickOcr) {
