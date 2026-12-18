@@ -23,6 +23,7 @@ data class NetworkExtensionStore(
     @ProtoNumber(2) val badgeLabel: String = "",
     @ProtoNumber(3) val signingKey: String = "",
     @ProtoNumber(4) val contact: Contact = Contact(),
+    @ProtoNumber(5) val iconUrl: String? = null,
     @ProtoNumber(101) val extensionList: ExtensionList? = null,
     @ProtoNumber(102) val extensionListUrl: String? = null,
 ) {
@@ -53,6 +54,7 @@ data class NetworkExtensionStore(
     data class Resources(
         @ProtoNumber(1) val apkUrl: String = "",
         @ProtoNumber(2) val iconUrl: String = "",
+        @ProtoNumber(501) val jarUrl: String? = null,
     )
 
     @Serializable
@@ -93,6 +95,7 @@ data class NetworkAnimeExtensionStore(
     @ProtoNumber(2) val badgeLabel: String = "",
     @ProtoNumber(3) val signingKey: String = "",
     @ProtoNumber(4) val contact: Contact = Contact(),
+    @ProtoNumber(5) val iconUrl: String? = null,
     @ProtoNumber(101) val extensionList: ExtensionList? = null,
     @ProtoNumber(102) val extensionListUrl: String? = null,
 ) {
@@ -124,6 +127,7 @@ data class NetworkAnimeExtensionStore(
     data class Resources(
         @ProtoNumber(1) val apkUrl: String = "",
         @ProtoNumber(2) val iconUrl: String = "",
+        @ProtoNumber(501) val jarUrl: String? = null,
     )
 
     @Serializable
@@ -164,6 +168,7 @@ data class NetworkExtensionStoreMetaOnly(
     @ProtoNumber(2) val badgeLabel: String = "",
     @ProtoNumber(3) val signingKey: String = "",
     @ProtoNumber(4) val contact: Contact = Contact(),
+    @ProtoNumber(5) val iconUrl: String? = null,
 ) {
     @Serializable
     data class Contact(

@@ -48,12 +48,12 @@ jobs:
             Japanese language immersion fork of Dantotsu integrating Chimahon-style immersion tools, Jimaku auto-subtitles, SeAnime-style extension health checking, and asbplayer-style Anki annotations & auto-mining.
 
             ### Highlights
-            - **Jimaku API**: Auto-fetches Japanese subtitles by AniList ID / title + episode with Jimaku picker tab.
-            - **Direct Clickable Subtitles & Two Popup Modes**: Compact Yomitan floating popup or Full bottom sheet with Jidoujisho-style tags, frequency badges, numbered senses, and highlighted example sentences.
-            - **Streaming Yomitan Definition & Frequency Dictionaries**: Imports `term_bank_*.json` and `term_meta_bank_*.json` (JPDB, Innocent, etc.) with low RAM footprint.
-            - **Seamless Manga Auto-OCR**: On-device Japanese OCR with 1-tap lookup and edge accidental-click protection.
-            - **SeAnime-Style Extension Health Auto-Tester & Verified Sources**: Live Working / Cloudflare / Broken probes + 1-tap Verified Sources quick-install.
-            - **asbplayer-Style Known-Word Annotations & Smart Context-Buffered Auto-Miner**: Conjugation/lemma matching, filler filtering, frequency rarity cap, prior/next sentence context buffering, Gemini 2.5 Flash translations, and customizable Anki / Kiku field mapping (including custom static fields like `IsCloze`).
+            - **Full Keiyoushi `index.pb` & Mihon 1.6 Extension Support**: Unknown-field-tolerant protobuf decoder, Mihon 1.6 model compatibility (`SManga.contentRating`, `trackers`, `Page.musicKey`, `SChapter.hasMusic`, `SMangaUpdate`), instant private installs, and 1-tap **Add Keiyoushi (`index.pb`)** in Verified Sources.
+            - **Integrated Nyaa Raws Streamers (Anime & Manga)**: Built-in SeAnime-style **Nyaa Raws [RAW]** torrent search and live streaming for both Anime and Manga (`.cbz`/`.zip`/image folders) with instant `.torrent` metadata loading.
+            - **Clean Raw Source Handling & Zero Infinite Loaders**: `[RAW]` cosmetic badges, official AniList Japanese `native` title search (no more multi-language synonym spam), and strict timeouts that cleanly terminate empty/dead sources instead of spinning forever.
+            - **Faster Manga Loading**: Instant chapter open (lazy `getImageUrl` resolution), single-download AVIF/JXL decoding, in-flight bitmap deduplication shared with OCR, and next-3-pages background prefetch.
+            - **Jimaku API, Direct Clickable Subtitles & Dual Popup Modes**: Auto-fetches Japanese subtitles, Compact Yomitan floating popup or Full bottom sheet with Jidoujisho-style tags, frequency badges, and highlighted examples.
+            - **AnkiDroid Sync, Kiku Field Mapping & Smart Auto-Mining**: Android 11+ AnkiDroid `<queries>` + runtime permission support, live Kiku/custom field auto-detection (`IsCloze`, etc.), known-word lemma annotations, rarity cap, context-buffered auto-mining, and Gemini translations.
           files: |
             app/build/outputs/apk/google/debug/app-google-arm64-v8a-debug.apk
             app/build/outputs/apk/google/debug/app-google-universal-debug.apk

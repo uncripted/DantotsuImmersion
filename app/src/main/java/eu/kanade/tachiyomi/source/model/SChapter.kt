@@ -92,6 +92,13 @@ interface SChapter : Serializable {
         set(_) {}
 
     /**
+     * Whether the chapter includes synchronized audio/music tracks (Mihon / TachiyomiX 1.6+).
+     */
+    var hasMusic: Boolean
+        get() = false
+        set(_) {}
+
+    /**
      * @property url absolute URL of the image.
      * @property aspectRatio width divided by height.
      */

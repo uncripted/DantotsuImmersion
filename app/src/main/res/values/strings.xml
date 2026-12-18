@@ -1859,4 +1859,5 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="immersion_verified_sources">Verified sources</string>
     <string name="immersion_verified_sources_desc">Quick-install curated working extensions from your configured repos</string>
     <string name="immersion_verified_sources_empty">Add an anime or manga extension repo first, or run Test all on installed extensions.</string>
+    <string name="source_not_found_hint">Nothing found on this source — switch source or tap Wrong Title.</string>
 </resources>

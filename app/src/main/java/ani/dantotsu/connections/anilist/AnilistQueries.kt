@@ -283,6 +283,7 @@ class AnilistQueries {
 
     private fun populateMediaBasics(media: Media, fetchedMedia: ApiMedia) {
         if (fetchedMedia.idMal != null) media.idMAL = fetchedMedia.idMal
+        fetchedMedia.title?.native?.takeIf { it.isNotBlank() }?.let { media.nameNative = it }
         media.isFav = fetchedMedia.isFavourite ?: false
         media.source = fetchedMedia.source?.toString()?.replace("_", " ")?.lowercase()?.split(" ")
             ?.joinToString(" ") { it.replaceFirstChar(Char::titlecase) }

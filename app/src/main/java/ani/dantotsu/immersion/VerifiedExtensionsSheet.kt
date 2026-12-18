@@ -31,9 +31,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ani.dantotsu.R
+import ani.dantotsu.settings.AddRepositoryBottomSheet
+import ani.dantotsu.settings.saving.PrefManager
+import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.snackString
 import ani.dantotsu.ui.components.ComposeBottomSheetFragment
 import ani.dantotsu.ui.theme.PoppinsFamily
+import ani.dantotsu.media.MediaType
 import eu.kanade.tachiyomi.extension.InstallStep
 import eu.kanade.tachiyomi.extension.anime.AnimeExtensionManager
 import eu.kanade.tachiyomi.extension.anime.model.AnimeExtension
@@ -169,6 +173,52 @@ class VerifiedExtensionsSheet : ComposeBottomSheetFragment() {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
                 )
+
+                if (selectedTab == 1) {
+                    var hasKeiyoushi by remember {
+                        mutableStateOf(
+                            PrefManager.getVal<Set<String>>(PrefName.MangaExtensionRepos)
+                                .any { it.contains("keiyoushi", ignoreCase = true) }
+                        )
+                    }
+                    if (!hasKeiyoushi) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Keiyoushi Manga Repo (index.pb)",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    fontFamily = PoppinsFamily,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                                Text(
+                                    text = "1-tap add for Rawkuma, MangaDex, Klz9 & 1000+ sources",
+                                    fontSize = 11.sp,
+                                    fontFamily = PoppinsFamily,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    AddRepositoryBottomSheet.addRepo(KEIYOUSHI_INDEX_PB_URL, MediaType.MANGA)
+                                    hasKeiyoushi = true
+                                    snackString("Added Keiyoushi (index.pb) — loading extensions…", activity)
+                                }
+                            ) {
+                                Text("Add", fontSize = 12.sp, fontFamily = PoppinsFamily)
+                            }
+                        }
+                    }
+                }
 
                 if (entries.isEmpty()) {
                     Text(
@@ -351,6 +401,8 @@ class VerifiedExtensionsSheet : ComposeBottomSheetFragment() {
     }
 
     companion object {
+        private const val KEIYOUSHI_INDEX_PB_URL =
+            "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb"
         private val recommendedAnimeKeywords = listOf(
             "AniZone", "AnimePahe", "HiAnime", "AllAnime", "AnimeKai", "Miruro", "Kaido", "AnimeOwl"
         )

@@ -5,6 +5,9 @@ import ani.dantotsu.parsers.ExtensionRepoMetaHelper
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.util.Logger
+import eu.kanade.tachiyomi.extension.api.NetworkAnimeExtensionStore
+import eu.kanade.tachiyomi.extension.api.NetworkExtensionStore
+import eu.kanade.tachiyomi.extension.api.NetworkExtensionStoreMetaOnly
 import eu.kanade.tachiyomi.extension.api.NetworkLegacyExtensionRepo
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.NetworkHelper
@@ -81,6 +84,7 @@ object ExtensionRepoFetchHelper {
         }
     }
 
+    @Suppress("UNCHECKED_CAST")
     @OptIn(ExperimentalSerializationApi::class)
     fun <T> decodeJsonOrProto(bytes: ByteArray, json: Json, serializer: KSerializer<T>): T? {
         if (bytes.isEmpty()) return null
@@ -89,9 +93,18 @@ object ExtensionRepoFetchHelper {
                 .onFailure { Logger.log("ExtensionRepoFetchHelper: JSON decode error: ${it.message}") }
                 .getOrNull()
         } else {
-            runCatching { ProtoBuf.decodeFromByteArray(serializer, bytes) }
-                .onFailure { Logger.log("ExtensionRepoFetchHelper: Protobuf decode error: ${it.message}") }
+            val fromKotlinx = runCatching { ProtoBuf.decodeFromByteArray(serializer, bytes) }
+                .onFailure { Logger.log("ExtensionRepoFetchHelper: ProtoBuf fallback triggered: ${it.message}") }
                 .getOrNull()
+            if (fromKotlinx != null) return fromKotlinx
+            when (serializer) {
+                NetworkExtensionStore.serializer() -> KeiyoushiProtoDecoder.decodeMangaStore(bytes) as? T
+                NetworkExtensionStore.ExtensionList.serializer() -> KeiyoushiProtoDecoder.decodeMangaExtensionList(bytes) as? T
+                NetworkAnimeExtensionStore.serializer() -> KeiyoushiProtoDecoder.decodeAnimeStore(bytes) as? T
+                NetworkAnimeExtensionStore.ExtensionList.serializer() -> KeiyoushiProtoDecoder.decodeAnimeExtensionList(bytes) as? T
+                NetworkExtensionStoreMetaOnly.serializer() -> KeiyoushiProtoDecoder.decodeMetaOnly(bytes) as? T
+                else -> null
+            }
         }
     }
 

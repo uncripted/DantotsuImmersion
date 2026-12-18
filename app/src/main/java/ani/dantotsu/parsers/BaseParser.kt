@@ -10,6 +10,7 @@ import ani.dantotsu.util.Logger
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.network.NetworkHelper
+import kotlinx.coroutines.withTimeoutOrNull
 import me.xdrop.fuzzywuzzy.FuzzySearch
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -47,6 +48,16 @@ abstract class BaseParser {
      * mostly redundant for official app, But override if you want to add different languages
      * **/
     open val language = "English"
+
+    /**
+     * True for Japanese / raw sources (e.g. Nyaa Raws, Rawkuma, ja-only extensions).
+     * When true, autoSearch searches only Japanese native title -> romaji instead of
+     * spamming every language/synonym.
+     */
+    open val isJapaneseRawSource: Boolean
+        get() = language.equals("Japanese", ignoreCase = true) ||
+            language.equals("ja", ignoreCase = true) ||
+            isJapaneseRawExtensionName(name)
 
     /**
      * Icon of the site, can be null
@@ -94,29 +105,91 @@ abstract class BaseParser {
             }
             saveShowResponse(mediaObj.id, response, true)
         } else {
-            setUserText("Searching : ${mediaObj.mainName()}")
-            Logger.log("Searching : ${mediaObj.mainName()}")
-            val results = search(mediaObj.mainName())
-            //log all results
-            results.forEach {
-                Logger.log("Result: ${it.name}")
-            }
-            val sortedResults = if (results.isNotEmpty()) {
-                results.sortedByDescending {
-                    fuzzyMatch(it.name, mediaObj.mainName())
+            response = withTimeoutOrNull(AUTO_SEARCH_TOTAL_TIMEOUT_MS) {
+                if (isJapaneseRawSource) {
+                    autoSearchJapaneseRaw(mediaObj)
+                } else {
+                    autoSearchStandard(mediaObj)
                 }
-            } else {
+            }
+            saveShowResponse(mediaObj.id, response)
+        }
+        return response
+    }
+
+    private suspend fun timedSearch(query: String): List<ShowResponse> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return withTimeoutOrNull(SEARCH_CALL_TIMEOUT_MS) {
+            try {
+                search(trimmed)
+            } catch (e: Exception) {
+                Logger.log("Search failed for '$trimmed' on $name: ${e.message}")
                 emptyList()
             }
-            response = sortedResults.firstOrNull()
-
-            val mainRatio = response?.let { fuzzyMatch(it.name, mediaObj.mainName()) } ?: 0
-            if (response == null || mainRatio < 85) {
-                response = searchRomajiCandidate(mediaObj, response, mainRatio)
-            }
-            response = searchSynonymCandidates(mediaObj, response)
-                        saveShowResponse(mediaObj.id, response)
+        } ?: run {
+            Logger.log("Search timed out for '$trimmed' on $name")
+            emptyList()
         }
+    }
+
+    /**
+     * Dedicated raw/Japanese auto-search: queries native Japanese title first,
+     * then falls back to Romaji only. Never searches English/multi-language synonyms.
+     */
+    private suspend fun autoSearchJapaneseRaw(mediaObj: Media): ShowResponse? {
+        val jpTitle = mediaObj.nameNative?.trim()?.takeIf { it.isNotEmpty() }
+            ?: mediaObj.synonyms.firstOrNull { containsJapaneseKana(it) }?.trim()
+
+        var best: ShowResponse? = null
+        var bestRatio = 0
+
+        if (!jpTitle.isNullOrBlank()) {
+            setUserText("Searching [RAW] : $jpTitle")
+            Logger.log("Searching [RAW] : $jpTitle")
+            val jpResults = timedSearch(jpTitle)
+            if (jpResults.isNotEmpty()) {
+                best = jpResults.maxByOrNull { fuzzyMatch(it.name, jpTitle) }
+                bestRatio = best?.let { fuzzyMatch(it.name, jpTitle) } ?: 0
+                if (best != null && bestRatio >= 50) return best
+            }
+        }
+
+        val romaji = mediaObj.nameRomaji.trim()
+        if (romaji.isNotBlank() && romaji != jpTitle) {
+            setUserText("Searching [RAW] : $romaji")
+            Logger.log("Searching [RAW] : $romaji")
+            val romajiResults = timedSearch(romaji)
+            val closestRomaji = romajiResults.maxByOrNull { fuzzyMatch(it.name, romaji) }
+            val romajiRatio = closestRomaji?.let { fuzzyMatch(it.name, romaji) } ?: 0
+            if (best == null || romajiRatio > bestRatio) {
+                best = closestRomaji
+            }
+        }
+        return best
+    }
+
+    private suspend fun autoSearchStandard(mediaObj: Media): ShowResponse? {
+        setUserText("Searching : ${mediaObj.mainName()}")
+        Logger.log("Searching : ${mediaObj.mainName()}")
+        val results = timedSearch(mediaObj.mainName())
+        results.forEach {
+            Logger.log("Result: ${it.name}")
+        }
+        val sortedResults = if (results.isNotEmpty()) {
+            results.sortedByDescending {
+                fuzzyMatch(it.name, mediaObj.mainName())
+            }
+        } else {
+            emptyList()
+        }
+        var response = sortedResults.firstOrNull()
+
+        val mainRatio = response?.let { fuzzyMatch(it.name, mediaObj.mainName()) } ?: 0
+        if (response == null || mainRatio < 85) {
+            response = searchRomajiCandidate(mediaObj, response, mainRatio)
+        }
+        response = searchSynonymCandidates(mediaObj, response)
         return response
     }
 
@@ -240,7 +313,7 @@ abstract class BaseParser {
     ): ShowResponse? {
         setUserText("Searching : ${mediaObj.nameRomaji}")
         Logger.log("Searching : ${mediaObj.nameRomaji}")
-        val romajiResults = search(mediaObj.nameRomaji)
+        val romajiResults = timedSearch(mediaObj.nameRomaji)
         val sortedRomajiResults = if (romajiResults.isNotEmpty()) {
             romajiResults.sortedByDescending { fuzzyMatch(it.name, mediaObj.nameRomaji) }
         } else emptyList()
@@ -263,14 +336,12 @@ abstract class BaseParser {
         val bestRatio = response?.let { fuzzyMatch(it.name, mediaObj.mainName()) } ?: 0
         if (response != null && bestRatio >= 80) return response
 
-        for (synonym in mediaObj.synonyms.take(4)) {
-            if (synonym.isBlank() || synonym == mediaObj.mainName() || synonym == mediaObj.nameRomaji) continue
+        val latinSynonyms = mediaObj.synonyms.filter { s ->
+            s.isNotBlank() && s != mediaObj.mainName() && s != mediaObj.nameRomaji && isMostlyLatin(s)
+        }
+        for (synonym in latinSynonyms.take(2)) {
             setUserText("Searching : $synonym")
-            val synonymResults = try {
-                search(synonym)
-            } catch (e: Exception) {
-                emptyList()
-            }
+            val synonymResults = timedSearch(synonym)
             val closestSynonym = synonymResults.maxByOrNull { fuzzyMatch(it.name, synonym) }
             if (closestSynonym != null) {
                 val synonymRatio = fuzzyMatch(closestSynonym.name, synonym)
@@ -285,8 +356,45 @@ abstract class BaseParser {
         }
         return response
     }
+    companion object {
+        private const val SEARCH_CALL_TIMEOUT_MS = 8_000L
+        private const val AUTO_SEARCH_TOTAL_TIMEOUT_MS = 16_000L
+    }
 }
 
+private val JAPANESE_KANA_REGEX = Regex("""[\u3040-\u309F\u30A0-\u30FF]""")
+private val JAPANESE_SCRIPT_REGEX = Regex("""[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]""")
+
+fun containsJapaneseKana(text: String): Boolean = JAPANESE_KANA_REGEX.containsMatchIn(text)
+fun containsJapaneseScript(text: String): Boolean = JAPANESE_SCRIPT_REGEX.containsMatchIn(text)
+
+private fun isMostlyLatin(text: String): Boolean {
+    val letters = text.count { it.isLetter() }
+    if (letters == 0) return false
+    val latin = text.count { it in 'A'..'Z' || it in 'a'..'z' }
+    return latin * 100 / letters >= 70
+}
+
+fun isJapaneseRawExtensionName(name: String): Boolean {
+    val lower = name.lowercase()
+    return lower.contains("[raw]") ||
+        lower.contains(" raw") ||
+        lower.contains("raws") ||
+        lower.contains("rawkuma") ||
+        lower.contains("rawdevart") ||
+        lower.contains("rawotaku") ||
+        lower.contains("klz9") ||
+        lower.contains("klmanga") ||
+        lower.contains("weloma") ||
+        lower.contains("senmanga") ||
+        lower.contains("jmanga") ||
+        lower.contains("lovehug") ||
+        lower.contains("nicomanga") ||
+        lower.contains("manga1000") ||
+        lower.contains("manga1001") ||
+        lower.contains("dokiraw") ||
+        lower.contains("syosetu")
+}
 
 /**
  * A single show which contains some episodes/chapters which is sent by the site using their search function.

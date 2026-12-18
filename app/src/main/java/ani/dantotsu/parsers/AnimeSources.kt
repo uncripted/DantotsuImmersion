@@ -26,38 +26,41 @@ object AnimeSources : WatchSources() {
         list = sortPinnedAnimeSources(
             createParsersFromExtensions(initialExtensions),
             pinnedAnimeSources
-        ) + listOf(
-            Lazier({ TorrentAnimeParser() }, "Torrent"),
-            Lazier({ LocalAnimeParser() }, "Local"),
-            Lazier({ OfflineAnimeParser() }, "Downloaded")
-        )
+        ) + builtInSources()
         isInitialized = true
 
         fromExtensions.collect { extensions ->
             list = sortPinnedAnimeSources(
                 createParsersFromExtensions(extensions),
                 pinnedAnimeSources
-            ) + listOf(
-                Lazier({ TorrentAnimeParser() }, "Torrent"),
-                Lazier({ LocalAnimeParser() }, "Local"),
-                Lazier({ OfflineAnimeParser() }, "Downloaded")
-            )
+            ) + builtInSources()
         }
     }
 
+    private fun builtInSources(): List<Lazier<BaseParser>> = listOf(
+        Lazier({ NyaaRawsAnimeParser() }, "Nyaa Raws [RAW]"),
+        Lazier({ TorrentAnimeParser() }, "Torrent"),
+        Lazier({ LocalAnimeParser() }, "Local"),
+        Lazier({ OfflineAnimeParser() }, "Downloaded")
+    )
+
     fun performReorderAnimeSources() {
-        list = list.filter { it.name != "Torrent" && it.name != "Local" && it.name != "Downloaded" }
-        list = sortPinnedAnimeSources(list, pinnedAnimeSources) + listOf(
-            Lazier({ TorrentAnimeParser() }, "Torrent"),
-            Lazier({ LocalAnimeParser() }, "Local"),
-            Lazier({ OfflineAnimeParser() }, "Downloaded")
-        )
+        list = list.filter {
+            it.name != "Nyaa Raws [RAW]" && it.name != "Torrent" && it.name != "Local" && it.name != "Downloaded"
+        }
+        list = sortPinnedAnimeSources(list, pinnedAnimeSources) + builtInSources()
     }
 
     private fun createParsersFromExtensions(extensions: List<AnimeExtension.Installed>): List<Lazier<BaseParser>> {
         return extensions.map { extension ->
-            val name = extension.name
-            Lazier({ DynamicAnimeParser(extension) }, name)
+            val isRaw = extension.sources.isNotEmpty() && extension.sources.all { it.lang.equals("ja", ignoreCase = true) } ||
+                isJapaneseRawExtensionName(extension.name)
+            val displayName = if (isRaw && !extension.name.contains("[RAW]", ignoreCase = true)) {
+                "${extension.name} [RAW]"
+            } else {
+                extension.name
+            }
+            Lazier({ DynamicAnimeParser(extension) }, displayName)
         }
     }
 

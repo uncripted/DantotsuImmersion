@@ -12,7 +12,7 @@ object PrivateExtensionInstall {
 
     fun isEnabled(type: MediaType): Boolean {
         val key = keyOf(type) ?: return false
-        return PrefManager.getCustomVal(key, false)
+        return PrefManager.getCustomVal(key, true)
     }
 
     fun setEnabled(type: MediaType, enabled: Boolean) {

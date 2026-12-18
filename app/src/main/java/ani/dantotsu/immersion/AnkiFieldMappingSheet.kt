@@ -104,6 +104,11 @@ class AnkiFieldMappingSheet : ComposeBottomSheetFragment() {
                         Text("Standard", fontSize = 12.sp, fontFamily = PoppinsFamily)
                     }
                     OutlinedButton(onClick = {
+                        val act = activity
+                        if (act != null && !AnkiDroidExporter.ensurePermission(act)) {
+                            snackString("Grant AnkiDroid permission, then tap Detect again", act)
+                            return@OutlinedButton
+                        }
                         lifecycleScope.launch(Dispatchers.IO) {
                             val detected = AnkiDroidExporter.detectModelFieldNames(context)
                             withContext(Dispatchers.Main) {

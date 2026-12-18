@@ -43,6 +43,7 @@ data class Media(
     val name: String?,
     val nameRomaji: String,
     val userPreferredName: String,
+    var nameNative: String? = null,
 
     var cover: String? = null,
     var banner: String? = null,
@@ -119,6 +120,7 @@ data class Media(
         name = apiMedia.title!!.english,
         nameRomaji = apiMedia.title!!.romaji,
         userPreferredName = apiMedia.title!!.userPreferred,
+        nameNative = apiMedia.title?.native,
         cover = apiMedia.coverImage?.large ?: apiMedia.coverImage?.medium,
         banner = apiMedia.bannerImage,
         status = apiMedia.status.toString(),
@@ -237,6 +239,7 @@ data class Media(
         name = node.alternativeTitles?.en ?: node.title,
         nameRomaji = node.title,
         userPreferredName = node.alternativeTitles?.en ?: node.title,
+        nameNative = node.alternativeTitles?.ja,
         cover = node.mainPicture?.large ?: node.mainPicture?.medium,
         banner = node.mainPicture?.large,
         status = when (node.status?.lowercase()) {

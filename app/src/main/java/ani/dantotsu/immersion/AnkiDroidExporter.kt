@@ -36,11 +36,32 @@ enum class AnkiExportOutcome {
  * (supporting Kiku / Lapis / arbitrary custom fields like IsCloze) and Jidoujisho-styled HTML.
  */
 object AnkiDroidExporter {
+    const val ANKI_PERMISSION = "com.ichi2.anki.permission.READ_WRITE_DATABASE"
+    private const val ANKI_PERMISSION_REQUEST_CODE = 9142
     private const val ANKI_AUTHORITY = "com.ichi2.anki.flashcards"
     private val NOTES_URI = Uri.parse("content://$ANKI_AUTHORITY/notes")
     private val DECKS_URI = Uri.parse("content://$ANKI_AUTHORITY/decks")
     private val MODELS_URI = Uri.parse("content://$ANKI_AUTHORITY/models")
     private val MEDIA_URI = Uri.parse("content://$ANKI_AUTHORITY/media")
+
+    /**
+     * Checks whether the AnkiDroid database permission is granted; if not (e.g. on real AnkiDroid
+     * where READ_WRITE_DATABASE is a dangerous runtime permission), requests it and returns false.
+     */
+    fun ensurePermission(activity: android.app.Activity): Boolean {
+        val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+            activity,
+            ANKI_PERMISSION,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            androidx.core.app.ActivityCompat.requestPermissions(
+                activity,
+                arrayOf(ANKI_PERMISSION),
+                ANKI_PERMISSION_REQUEST_CODE,
+            )
+        }
+        return granted
+    }
 
     fun saveScreenshot(context: Context, bitmap: Bitmap): String? {
         return try {

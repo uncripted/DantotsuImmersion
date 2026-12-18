@@ -787,19 +787,28 @@ class MediaDetailsViewModel : ViewModel() {
     }
 
     suspend fun loadEpisodes(media: Media, i: Int, invalidate: Boolean = false) {
-        val isOffline = watchSources?.get(i) is OfflineAnimeParser
+        val parser = watchSources?.get(i)
+        val isOffline = parser is OfflineAnimeParser
+        val timeoutMs = if (parser is ani.dantotsu.parsers.TorrentAnimeParser || parser is ani.dantotsu.parsers.NyaaRawsAnimeParser) 35_000L else 22_000L
         val current = epsLoaded[i]
         if (current.isNullOrEmpty() || invalidate || isOffline) {
-            val loaded = watchSources?.loadEpisodesFromMedia(
-                i = i,
-                media = media,
-                invalidate = invalidate,
-                onCachedLoaded = { cached ->
-                    epsLoaded[i] = cached
-                    episodes.postValue(epsLoaded)
+            val loaded = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+                watchSources?.loadEpisodesFromMedia(
+                    i = i,
+                    media = media,
+                    invalidate = invalidate,
+                    onCachedLoaded = { cached ->
+                        epsLoaded[i] = cached
+                        episodes.postValue(epsLoaded)
+                    }
+                )
+            }
+            if (loaded == null) {
+                ani.dantotsu.snackString("Source timed out — try another source")
+                if (epsLoaded[i] == null || invalidate) {
+                    epsLoaded[i] = mutableMapOf()
                 }
-            ) ?: mutableMapOf()
-            if (loaded.isNotEmpty() || invalidate) {
+            } else if (loaded.isNotEmpty() || invalidate || epsLoaded[i] == null) {
                 epsLoaded[i] = loaded
             }
         }
@@ -1079,21 +1088,33 @@ class MediaDetailsViewModel : ViewModel() {
 
     suspend fun loadMangaChapters(media: Media, i: Int, invalidate: Boolean = false) {
         Logger.log("Loading Manga Chapters : $mangaLoaded")
-        val isOffline = mangaReadSources?.get(i) is OfflineMangaParser
+        val parser = mangaReadSources?.get(i)
+        val isOffline = parser is OfflineMangaParser
+        val timeoutMs = if (parser is ani.dantotsu.parsers.NyaaRawsMangaParser) 35_000L else 22_000L
         val current = mangaLoaded[i]
         if (current.isNullOrEmpty() || invalidate || isOffline) tryWithSuspend {
-            val loaded = mangaReadSources?.loadChaptersFromMedia(
-                i = i,
-                media = media,
-                invalidate = invalidate,
-                onCachedLoaded = { cached ->
-                    mangaLoaded[i] = cached
-                    mangaChapters.postValue(mangaLoaded)
+            val loaded = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+                mangaReadSources?.loadChaptersFromMedia(
+                    i = i,
+                    media = media,
+                    invalidate = invalidate,
+                    onCachedLoaded = { cached ->
+                        mangaLoaded[i] = cached
+                        mangaChapters.postValue(mangaLoaded)
+                    }
+                )
+            }
+            if (loaded == null) {
+                ani.dantotsu.snackString("Source timed out — try another source")
+                if (mangaLoaded[i] == null || invalidate) {
+                    mangaLoaded[i] = mutableMapOf()
                 }
-            ) ?: mutableMapOf()
-            if (loaded.isNotEmpty() || invalidate) {
+            } else if (loaded.isNotEmpty() || invalidate || mangaLoaded[i] == null) {
                 mangaLoaded[i] = loaded
             }
+        }
+        if (mangaLoaded[i] == null) {
+            mangaLoaded[i] = mutableMapOf()
         }
         mangaChapters.postValue(mangaLoaded)
     }
@@ -1120,12 +1141,17 @@ class MediaDetailsViewModel : ViewModel() {
         selected: Selected,
         post: Boolean = true
     ): Boolean {
-
+        val parser = mangaReadSources?.get(selected.sourceIndex)
+        val timeoutMs = if (parser is ani.dantotsu.parsers.NyaaRawsMangaParser) 45_000L else 20_000L
         return tryWithSuspend(true) {
-            chapter.addImages(
-                mangaReadSources?.get(selected.sourceIndex)
-                    ?.loadImages(chapter.link, chapter.sChapter) ?: return@tryWithSuspend false
-            )
+            val images = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+                parser?.loadImages(chapter.link, chapter.sChapter)
+            }
+            if (images == null) {
+                ani.dantotsu.snackString("Loading pages timed out")
+                return@tryWithSuspend false
+            }
+            chapter.addImages(images)
             if (post) mangaChapter.postValue(chapter)
             true
         } ?: false

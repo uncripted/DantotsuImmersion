@@ -20,6 +20,11 @@ open class Page(
     val number: Int
         get() = index + 1
 
+    /**
+     * Optional background music key attached to this page (Mihon / TachiyomiX 1.6+).
+     */
+    var musicKey: String? = null
+
     @kotlin.jvm.Transient
     @KotlinxTransient
     private val _statusFlow = MutableStateFlow(State.QUEUE)

@@ -405,6 +405,9 @@ abstract class BaseImageAdapter(
             }
         }
 
+        private val inFlightBitmaps =
+            java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Bitmap?>>()
+
         suspend fun Context.loadBitmap(
             link: FileUrl,
             transforms: List<BitmapTransformation>
@@ -417,30 +420,46 @@ abstract class BaseImageAdapter(
                     return@tryWithSuspend memCached
                 }
 
-                withContext(Dispatchers.IO) {
-                    val localFile = File(link.url)
-                    val baseBitmap = this@loadBitmap.decodeSourceBitmap(link, mangaCache) ?: return@withContext null
+                // Deduplicate concurrent fetches for the same page (display + OCR + prefetch).
+                val newDeferred = kotlinx.coroutines.CompletableDeferred<Bitmap?>()
+                val existing = inFlightBitmaps.putIfAbsent(cacheKey, newDeferred)
+                if (existing != null) {
+                    return@tryWithSuspend existing.await()
+                }
 
-                    val result = if (transforms.isEmpty()) {
-                        baseBitmap
-                    } else {
-                        val transformed = Glide.with(this@loadBitmap)
-                            .asBitmap()
-                            .load(baseBitmap)
-                            .diskCacheStrategy(DiskCacheStrategy.NONE)
-                            .transform(*transforms.toTypedArray())
-                            .submit()
-                            .get()
-                        if (transformed != null && transformed != baseBitmap && !baseBitmap.isRecycled) {
-                            baseBitmap.recycle()
+                try {
+                    val result = withContext(Dispatchers.IO) {
+                        val baseBitmap = this@loadBitmap.decodeSourceBitmap(link, mangaCache)
+                            ?: return@withContext null
+
+                        val processed = if (transforms.isEmpty()) {
+                            baseBitmap
+                        } else {
+                            val transformed = Glide.with(this@loadBitmap)
+                                .asBitmap()
+                                .load(baseBitmap)
+                                .diskCacheStrategy(DiskCacheStrategy.NONE)
+                                .transform(*transforms.toTypedArray())
+                                .submit()
+                                .get()
+                            if (transformed != null && transformed != baseBitmap && !baseBitmap.isRecycled) {
+                                baseBitmap.recycle()
+                            }
+                            transformed ?: baseBitmap
                         }
-                        transformed ?: baseBitmap
-                    }
 
-                    if (!result.isRecycled) {
-                        mangaCache.putBitmap(cacheKey, result)
+                        if (!processed.isRecycled) {
+                            mangaCache.putBitmap(cacheKey, processed)
+                        }
+                        processed
                     }
+                    newDeferred.complete(result)
                     result
+                } catch (t: Throwable) {
+                    newDeferred.complete(null)
+                    throw t
+                } finally {
+                    inFlightBitmaps.remove(cacheKey, newDeferred)
                 }
             }
         }
@@ -676,7 +695,12 @@ abstract class BaseImageAdapter(
             link: FileUrl,
             mangaCache: MangaCache
         ): Bitmap? {
-            val localFile = File(link.url)
+            val normalizedPath = if (link.url.startsWith("file://")) {
+                link.url.removePrefix("file://")
+            } else {
+                link.url
+            }
+            val localFile = File(normalizedPath)
             return when {
                 localFile.exists() -> {
                     val glideBitmap = try {

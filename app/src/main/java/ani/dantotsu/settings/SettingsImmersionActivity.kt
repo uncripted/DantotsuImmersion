@@ -5,6 +5,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import androidx.lifecycle.lifecycleScope
 import ani.dantotsu.R
+import ani.dantotsu.immersion.AnkiDroidExporter
 import ani.dantotsu.immersion.AnkiFieldMapping
 import ani.dantotsu.immersion.AnkiFieldMappingSheet
 import ani.dantotsu.immersion.AnkiKnownWordsStore
@@ -231,6 +232,10 @@ object ImmersionScreen : SettingsScreen(
                 },
                 onClick = { host, _ ->
                     val act = host.activity
+                    if (!AnkiDroidExporter.ensurePermission(act)) {
+                        snackString("Grant AnkiDroid database permission, then tap Sync again", act)
+                        return@actionRow
+                    }
                     act.lifecycleScope.launch(Dispatchers.IO) {
                         val synced = AnkiKnownWordsStore.getInstance(act).syncFromAnkiDroid(act)
                         withContext(Dispatchers.Main) {

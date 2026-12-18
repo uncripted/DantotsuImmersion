@@ -19,6 +19,7 @@ const val MEDIA_NODE_GRAPHQL_FIELDS = """
           title {
               english
               romaji
+              native
               userPreferred
           }
           mediaListEntry {
@@ -140,6 +141,7 @@ fun characterInformation(includeMediaInfo: Boolean) = """
           title {
               english
               romaji
+              native
               userPreferred
           }
           mediaListEntry {
@@ -283,6 +285,7 @@ coverImage {
 title {
   english
   romaji
+  native
   userPreferred
 }
 description

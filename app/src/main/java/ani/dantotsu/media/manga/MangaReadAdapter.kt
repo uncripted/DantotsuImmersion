@@ -343,11 +343,21 @@ class MangaReadAdapter(
 
     fun handleChapters() {
         val rawChapters = media.manga?.chapters
-        if (rawChapters.isNullOrEmpty()) {
+        if (rawChapters == null) {
             ui.continueText = null
             ui.notFoundText = null
             clearChips()
             ui.progressVisible = true
+            return
+        }
+        if (rawChapters.isEmpty()) {
+            ui.continueText = null
+            clearChips()
+            ui.progressVisible = false
+            handleMissingSourceSearch(false)
+            if (ui.notFoundText == null) {
+                ui.notFoundText = fragment.getString(R.string.source_not_found_hint)
+            }
             return
         }
 

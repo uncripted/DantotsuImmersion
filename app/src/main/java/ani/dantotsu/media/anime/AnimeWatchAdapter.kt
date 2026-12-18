@@ -398,11 +398,21 @@ class AnimeWatchAdapter(
 
     fun handleEpisodes() {
         val animeEpisodes = media.anime?.episodes
-        if (animeEpisodes.isNullOrEmpty()) {
+        if (animeEpisodes == null) {
             ui.continueText = null
             ui.notFoundText = null
             clearChips()
             ui.progressVisible = true
+            return
+        }
+        if (animeEpisodes.isEmpty()) {
+            ui.continueText = null
+            clearChips()
+            ui.progressVisible = false
+            updateSourceNotFoundState()
+            if (ui.notFoundText == null) {
+                ui.notFoundText = fragment.getString(R.string.source_not_found_hint)
+            }
             return
         }
 

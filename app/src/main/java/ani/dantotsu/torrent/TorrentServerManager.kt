@@ -466,16 +466,20 @@ class TorrentServerManager(private val context: Context) {
         markUsed()
 
         val cacheDir = getTorrentCacheDir()
+        var parsedInfo: TorrentInfo? = null
         val handle = when {
             url.startsWith("magnet:", ignoreCase = true) -> addMagnet(url, cacheDir)
-            url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true) ->
-                addTorrentFromUrl(url, cacheDir)
+            url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true) -> {
+                val pair = addTorrentFromUrlWithInfo(url, cacheDir)
+                parsedInfo = pair?.second
+                pair?.first
+            }
             else -> addTorrentFromFile(url, cacheDir)
         } ?: throw Exception("Failed to add torrent: $url")
 
         // Explicitly resume to ensure downloading starts
         handle.resume()
-        return describeTorrent(handle, url, title)
+        return describeTorrent(handle, url, title, parsedInfo)
     }
 
     /** A magnet from cached metadata when there is some, else from the swarm. */
@@ -523,11 +527,21 @@ class TorrentServerManager(private val context: Context) {
         return handle
     }
 
-    private fun addTorrentFromUrl(url: String, cacheDir: File): TorrentHandle? {
+    private fun addTorrentFromUrlWithInfo(url: String, cacheDir: File): kotlin.Pair<TorrentHandle, TorrentInfo>? {
         val tempFile = downloadTorrentFile(url) ?: return null
         return try {
             val ti = TorrentInfo(tempFile)
-            addFromTorrentInfo(ti, ti.infoHash().toHex().uppercase(Locale.US), cacheDir)
+            val hash = ti.infoHash().toHex().uppercase(Locale.US)
+            val sha1 = Sha1Hash.parseHex(hash)
+            var handle = addFromTorrentInfo(ti, hash, cacheDir)
+            var waited = 0
+            while ((handle == null || !handle.isValid) && waited < 40) {
+                if (!sessionManager.isRunning) break
+                Thread.sleep(50)
+                handle = sessionManager.find(sha1)
+                waited++
+            }
+            if (handle != null && handle.isValid) handle to ti else null
         } finally {
             runCatching { tempFile.delete() }
         }
@@ -541,10 +555,16 @@ class TorrentServerManager(private val context: Context) {
     }
 
     /** Remembers where [handle] came from and lists its files. */
-    private fun describeTorrent(handle: TorrentHandle, url: String, title: String): Torrent {
+    private fun describeTorrent(
+        handle: TorrentHandle,
+        url: String,
+        title: String,
+        fallbackInfo: TorrentInfo? = null,
+    ): Torrent {
         val infoHash = handle.infoHash().toHex()
         sources[infoHash.uppercase(Locale.US)] = url
-        val fileStats = handle.torrentFile()?.files()?.let { fileStorage ->
+        val torrentInfo = handle.torrentFile() ?: fallbackInfo
+        val fileStats = torrentInfo?.files()?.let { fileStorage ->
             List(fileStorage.numFiles()) { i ->
                 FileStat(
                     id = i,
@@ -555,9 +575,9 @@ class TorrentServerManager(private val context: Context) {
         } ?: emptyList()
         return Torrent(
             title = title,
-            name = handle.getName() ?: title,
+            name = handle.getName() ?: torrentInfo?.name() ?: title,
             hash = infoHash,
-            torrent_size = handle.torrentFile()?.totalSize() ?: 0L,
+            torrent_size = torrentInfo?.totalSize() ?: 0L,
             file_stats = fileStats
         )
     }

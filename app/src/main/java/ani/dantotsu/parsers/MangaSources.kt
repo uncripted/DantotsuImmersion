@@ -26,10 +26,7 @@ object MangaSources : MangaReadSources() {
         list = sortPinnedMangaSources(
             createParsersFromExtensions(initialExtensions),
             pinnedMangaSources
-        ) + listOf(
-            Lazier({ LocalMangaParser() }, "Local"),
-            Lazier({ OfflineMangaParser() }, "Downloaded")
-        )
+        ) + builtInSources()
         isInitialized = true
 
         // Update as StateFlow emits new values
@@ -37,26 +34,34 @@ object MangaSources : MangaReadSources() {
             list = sortPinnedMangaSources(
                 createParsersFromExtensions(extensions),
                 pinnedMangaSources
-            ) + listOf(
-                Lazier({ LocalMangaParser() }, "Local"),
-                Lazier({ OfflineMangaParser() }, "Downloaded")
-            )
+            ) + builtInSources()
         }
     }
 
+    private fun builtInSources(): List<Lazier<BaseParser>> = listOf(
+        Lazier({ NyaaRawsMangaParser() }, "Nyaa Raws [RAW]"),
+        Lazier({ LocalMangaParser() }, "Local"),
+        Lazier({ OfflineMangaParser() }, "Downloaded")
+    )
+
     fun performReorderMangaSources() {
-        //remove the downloaded source from the list to avoid duplicates
-        list = list.filter { it.name != "Downloaded" && it.name != "Local" }
-        list = sortPinnedMangaSources(list, pinnedMangaSources) + listOf(
-            Lazier({ LocalMangaParser() }, "Local"),
-            Lazier({ OfflineMangaParser() }, "Downloaded")
-        )
+        //remove built-in sources from the list to avoid duplicates
+        list = list.filter {
+            it.name != "Nyaa Raws [RAW]" && it.name != "Downloaded" && it.name != "Local"
+        }
+        list = sortPinnedMangaSources(list, pinnedMangaSources) + builtInSources()
     }
 
     private fun createParsersFromExtensions(extensions: List<MangaExtension.Installed>): List<Lazier<BaseParser>> {
         return extensions.map { extension ->
-            val name = extension.name
-            Lazier({ DynamicMangaParser(extension) }, name)
+            val isRaw = extension.sources.isNotEmpty() && extension.sources.all { it.lang.equals("ja", ignoreCase = true) } ||
+                isJapaneseRawExtensionName(extension.name)
+            val displayName = if (isRaw && !extension.name.contains("[RAW]", ignoreCase = true)) {
+                "${extension.name} [RAW]"
+            } else {
+                extension.name
+            }
+            Lazier({ DynamicMangaParser(extension) }, displayName)
         }
     }
 

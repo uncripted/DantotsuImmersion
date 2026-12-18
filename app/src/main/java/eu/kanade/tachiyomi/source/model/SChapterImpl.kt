@@ -41,6 +41,8 @@ class SChapterImpl : SChapter {
 
     override var thumbnail: SChapter.Thumbnail? = null
 
+    override var hasMusic: Boolean = false
+
     @Transient
     private var _memo: JsonObject? = JsonObject(emptyMap())
 

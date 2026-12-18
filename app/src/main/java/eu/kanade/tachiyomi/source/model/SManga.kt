@@ -50,7 +50,14 @@ interface SManga : Serializable {
     /**
      * Age or content rating for the manga.
      */
-    var contentRating: ContentRating
+    var contentRating: ContentRating?
+
+    /**
+     * External tracker IDs associated with this manga (Mihon / TachiyomiX 1.6+).
+     */
+    var trackers: Map<Tracker, String>
+        get() = emptyMap()
+        set(_) {}
 
     /**
      * Source-provided rating score for the manga.
@@ -91,6 +98,7 @@ interface SManga : Serializable {
         it.banner = banner
         it.language = language
         it.contentRating = contentRating
+        it.trackers = trackers
         it.score = score
         it.readingMode = readingMode
         it.update_strategy = update_strategy
@@ -108,6 +116,20 @@ interface SManga : Serializable {
         RIGHT_TO_LEFT,
         LEFT_TO_RIGHT,
         LONG_STRIP,
+    }
+
+    enum class Tracker {
+        AniList,
+        AnimePlanet,
+        Bangumi,
+        Comick,
+        Hikka,
+        Kitsu,
+        MangaBaka,
+        MangaUpdates,
+        MyAnimeList,
+        NovelUpdates,
+        Shikimori,
     }
 
     companion object {
@@ -137,7 +159,8 @@ fun SManga.copyFrom(other: SManga) {
     if (other.language != null) language = other.language
     if (other.score != null) score = other.score
     if (other.readingMode != null) readingMode = other.readingMode
-    contentRating = other.contentRating
+    if (other.contentRating != null) contentRating = other.contentRating
+    if (other.trackers.isNotEmpty()) trackers = other.trackers
     status = other.status
     update_strategy = other.update_strategy
     initialized = other.initialized

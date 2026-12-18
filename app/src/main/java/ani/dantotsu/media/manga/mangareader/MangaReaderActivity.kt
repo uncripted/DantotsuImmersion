@@ -1591,6 +1591,29 @@ class MangaReaderActivity : AppCompatActivity() {
         }
     }
 
+    private var pagePrefetchJob: kotlinx.coroutines.Job? = null
+
+    private fun prefetchUpcomingPages(currentPage: Long) {
+        if (!::chapter.isInitialized) return
+        val chapImages = if (directionPagedBT) chapter.images().reversed() else chapter.images()
+        if (chapImages.isEmpty()) return
+        val startIdx = currentPage.toInt().coerceIn(0, chapImages.size)
+        val endIdx = (startIdx + 3).coerceAtMost(chapImages.size)
+        if (startIdx >= endIdx) return
+        val upcoming = chapImages.subList(startIdx, endIdx).map { it.url }
+
+        pagePrefetchJob?.cancel()
+        pagePrefetchJob = scope.launch(Dispatchers.IO) {
+            for (url in upcoming) {
+                try {
+                    loadBitmap(url, emptyList<BitmapTransformation>())
+                } catch (_: Exception) {
+                    // Best-effort prefetch
+                }
+            }
+        }
+    }
+
     private val loading = AtomicBoolean(false)
     private val pagePersistLock = Any()
     private var pagePersistSeq = 0L
@@ -1605,6 +1628,7 @@ class MangaReaderActivity : AppCompatActivity() {
         if (currentChapterPage != page) {
             currentChapterPage = page
             prefetchImmersionOcrForCurrentPage()
+            prefetchUpcomingPages(page)
             triggerEInkFlash()
             val chapNum = chapter.number
             val seq = synchronized(pagePersistLock) { ++pagePersistSeq }

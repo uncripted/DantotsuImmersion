@@ -85,6 +85,11 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
         (extension.sources.firstOrNull() as? AnimeHttpSource)?.baseUrl ?: extension.sources.firstOrNull()?.name ?: ""
     override val isNSFW = extension.isNsfw
     override val icon = extension.icon
+    override val isJapaneseRawSource: Boolean
+        get() {
+            val active = extension.sources.getOrNull(sourceLanguage) ?: extension.sources.firstOrNull()
+            return active?.lang.equals("ja", ignoreCase = true) || isJapaneseRawExtensionName(name)
+        }
 
     @Volatile
     private var activeHttpServer: HttpServer? = null
@@ -647,6 +652,11 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
         (extension.sources.firstOrNull() as? HttpSource)?.baseUrl ?: extension.sources.firstOrNull()?.name ?: ""
     override val isNSFW = extension.isNsfw
     override val icon = extension.icon
+    override val isJapaneseRawSource: Boolean
+        get() {
+            val active = extension.sources.getOrNull(sourceLanguage) ?: extension.sources.firstOrNull()
+            return active?.lang.equals("ja", ignoreCase = true) || isJapaneseRawExtensionName(name)
+        }
 
     override suspend fun loadChapters(
         mangaLink: String,
@@ -686,45 +696,29 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
     override suspend fun loadImages(chapterLink: String, sChapter: SChapter): List<MangaImage> {
         val source = (extension.sources.getOrNull(sourceLanguage)
             ?: extension.sources.firstOrNull()) as? HttpSource ?: return emptyList()
-        val imageDataList: MutableList<ImageData> = mutableListOf()
-        val ret = coroutineScope {
-            try {
-                Logger.log("source.name " + source.name)
-                val res = source.getPageList(sChapter)
-                val reIndexedPages =
-                    res.mapIndexed { index, page -> Page(index, page.url, page.imageUrl, page.uri) }
+        return try {
+            Logger.log("source.name " + source.name)
+            val res = source.getPageList(sChapter)
+            val reIndexedPages =
+                res.mapIndexed { index, page -> Page(index, page.url, page.imageUrl, page.uri) }
 
-                val semaphore = Semaphore(5)
-                val deferreds = reIndexedPages.map { page ->
-                    async(Dispatchers.IO) {
-                        semaphore.withPermit {
-                            val imageUrl = if (page.imageUrl.isNullOrBlank()) {
-                                runCatching { source.getImageUrl(page) }.getOrNull() ?: page.imageUrl
-                            } else {
-                                page.imageUrl
-                            }
-                            val resolvedPage = if (imageUrl != page.imageUrl) {
-                                Page(page.index, page.url, imageUrl, page.uri)
-                            } else {
-                                page
-                            }
-                            mangaCache.put(resolvedPage.imageUrl ?: "", ImageData(resolvedPage, source))
-                            imageDataList += ImageData(resolvedPage, source)
-                            Logger.log("put page: ${resolvedPage.imageUrl}")
-                            pageToMangaImage(resolvedPage)
-                        }
-                    }
+            // Fast path: do NOT block chapter opening resolving every lazy page URL upfront.
+            // Pages with blank imageUrl are cached under page.url and resolved on demand in
+            // ImageData.fetchAndProcessImage() as the user reads & prefetches ahead.
+            reIndexedPages.map { page ->
+                val cacheKey = page.imageUrl?.takeIf { it.isNotBlank() } ?: page.url
+                mangaCache.put(cacheKey, ImageData(page, source))
+                if (page.imageUrl.isNullOrBlank()) {
+                    MangaImage(FileUrl(cacheKey), false, page)
+                } else {
+                    pageToMangaImage(page)
                 }
-
-                deferreds.awaitAll()
-
-            } catch (e: Exception) {
-                Logger.log("loadImages Exception: $e")
-                snackString("Failed to load images: $e")
-                emptyList()
             }
+        } catch (e: Exception) {
+            Logger.log("loadImages Exception: $e")
+            snackString("Failed to load images: $e")
+            emptyList()
         }
-        return ret
     }
 
     suspend fun imageList(sChapter: SChapter): List<ImageData> {
@@ -792,9 +786,14 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
             val res = try {
                 source.getSearchManga(1, query, source.getFilterList())
             } catch (e: Throwable) {
-                if (source is CatalogueSource) {
-                    source.fetchSearchManga(1, query, source.getFilterList()).awaitSingle()
+                if (e is AbstractMethodError || e is NoSuchMethodError) {
+                    if (source is CatalogueSource) {
+                        source.fetchSearchManga(1, query, source.getFilterList()).awaitSingle()
+                    } else {
+                        throw e
+                    }
                 } else {
+                    Logger.log("getSearchManga error on ${source.name}: ${e.javaClass.simpleName}: ${e.message}")
                     throw e
                 }
             }
@@ -806,8 +805,8 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
                 snackString("Failed to bypass Cloudflare")
             }
             emptyList()
-        } catch (e: Exception) {
-            Logger.log("General exception in search: $e")
+        } catch (e: Throwable) {
+            Logger.log("General exception in search (${source.name}): ${e.javaClass.name}: ${e.message}")
             emptyList()
         }
     }

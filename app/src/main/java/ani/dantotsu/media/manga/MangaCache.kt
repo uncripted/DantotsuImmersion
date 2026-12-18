@@ -31,9 +31,19 @@ data class ImageData(
     ): Bitmap? {
         return withContext(Dispatchers.IO) {
             try {
+                // Lazy imageUrl resolution for extensions whose getPageList() returns page URLs only.
+                if (page.imageUrl.isNullOrBlank()) {
+                    val resolved = runCatching { httpSource.getImageUrl(page) }.getOrNull()
+                    if (!resolved.isNullOrBlank()) {
+                        page.imageUrl = resolved
+                    } else {
+                        return@withContext null
+                    }
+                }
+
                 val dataSaver = createDataSaver()
                 val compressedUrl = dataSaver.compress(page.imageUrl ?: "")
-                
+
                 val originalUrl = page.imageUrl
                 var bitmap: Bitmap? = null
                 var success = false
@@ -42,17 +52,22 @@ data class ImageData(
                     inPreferredConfig = Bitmap.Config.RGB_565
                 }
 
+                fun decodeBytesWithFallback(bytes: ByteArray): Bitmap? {
+                    if (bytes.isEmpty()) return null
+                    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
+                        ?: ani.dantotsu.media.manga.mangareader.BaseImageAdapter.decodeWithLibvips(
+                            bytes.inputStream()
+                        )
+                }
+
                 if (compressedUrl != originalUrl) {
                     try {
                         page.imageUrl = compressedUrl
                         val response = httpSource.getImage(page)
                         Logger.log("DataSaver Response: ${response.code} - ${response.message}")
                         if (response.isSuccessful) {
-                            bitmap = response.use {
-                                it.body.byteStream().use { inputStream ->
-                                    BitmapFactory.decodeStream(inputStream, null, decodeOptions)
-                                }
-                            }
+                            val bytes = response.use { it.body.bytes() }
+                            bitmap = decodeBytesWithFallback(bytes)
                             if (bitmap != null) {
                                 success = true
                             }
@@ -73,11 +88,8 @@ data class ImageData(
                     val response = httpSource.getImage(page)
                     Logger.log("Response: ${response.code} - ${response.message}")
                     if (response.isSuccessful) {
-                        bitmap = response.use {
-                            it.body.byteStream().use { inputStream ->
-                                BitmapFactory.decodeStream(inputStream, null, decodeOptions)
-                            }
-                        }
+                        val bytes = response.use { it.body.bytes() }
+                        bitmap = decodeBytesWithFallback(bytes)
                     } else {
                         response.close()
                     }
