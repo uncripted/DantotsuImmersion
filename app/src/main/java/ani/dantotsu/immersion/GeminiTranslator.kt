@@ -26,8 +26,8 @@ import uy.kohesive.injekt.api.get
  * Gemini API sentence translation helper for Anki card mining.
  */
 object GeminiTranslator {
-    const val MODEL_FLASH = "gemini-2.5-flash"
-    const val MODEL_FLASH_LITE = "gemini-2.5-flash-lite"
+    const val MODEL_FLASH = "gemini-3.8-flash"
+    const val MODEL_FLASH_LITE = "gemini-3.5-flash-lite"
     private const val MODEL = MODEL_FLASH
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
