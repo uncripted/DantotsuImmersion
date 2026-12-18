@@ -2,6 +2,7 @@ package ani.dantotsu.immersion
 
 import android.content.DialogInterface
 import android.os.Bundle
+import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -14,9 +15,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -34,7 +35,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
@@ -42,6 +45,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.google.android.material.bottomsheet.BottomSheetBehavior
 import ani.dantotsu.R
 import ani.dantotsu.copyToClipboard
 import ani.dantotsu.settings.saving.PrefManager
@@ -62,6 +66,22 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
     override val opensOverImmersiveScreen: Boolean get() = true
 
     var onDismissCallback: (() -> Unit)? = null
+
+    override fun onStart() {
+        super.onStart()
+        // Prevent BottomSheetBehavior from stealing vertical scroll gestures and dragging the
+        // entire sheet box when scrolling up/down through Jitendex definitions.
+        val sheet = dialog?.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+        if (sheet != null) {
+            runCatching {
+                BottomSheetBehavior.from(sheet).apply {
+                    state = BottomSheetBehavior.STATE_EXPANDED
+                    skipCollapsed = true
+                    isDraggable = false
+                }
+            }
+        }
+    }
 
     override fun onDismiss(dialog: DialogInterface) {
         super.onDismiss(dialog)
@@ -241,13 +261,19 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                         }
                     }
                     else -> {
-                        LazyColumn(
+                        val screenH = LocalConfiguration.current.screenHeightDp
+                        val maxSheetListH = (screenH * 0.56f).coerceIn(220f, 460f).dp
+                        val scrollState = rememberScrollState()
+                        LaunchedEffect(startOffset, endOffset) { scrollState.scrollTo(0) }
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 380.dp),
+                                .heightIn(max = maxSheetListH)
+                                .clipToBounds()
+                                .verticalScroll(scrollState),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            itemsIndexed(matches, key = { idx, m -> "${idx}_${m.dictionaryTitle}_${m.term}_${m.reading}" }) { idx, match ->
+                            matches.forEachIndexed { idx, match ->
                                 val itemKey = "${idx}_${match.term}"
                                 val fam = familiarityByTerm[match.term] ?: WordFamiliarity.UNKNOWN
                                 JidoujishoMatchCard(
@@ -288,6 +314,10 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                                                     clipWindow = clipWindow,
                                                     screenshotPath = screenshotPath,
                                                     frequencyDisplay = match.frequency?.let { "${it.dictionaryTitle} #${it.display}" },
+                                                    matchedSurface = match.matchedSurface,
+                                                    dictionaryTitle = match.dictionaryTitle,
+                                                    tags = match.tags,
+                                                    frequencyRank = match.frequency?.rank,
                                                 ),
                                             )
                                             withContext(Dispatchers.Main) {

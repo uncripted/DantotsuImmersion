@@ -105,6 +105,15 @@ object ImmersionScreen : SettingsScreen(
                 title = R.string.immersion_subtitle_ocr,
                 summary = R.string.immersion_subtitle_ocr_desc,
                 icon = R.drawable.ic_round_image_search_24,
+                refresh = true,
+            ),
+            choiceRow(
+                key = PrefName.ImmersionSubtitleOcrEngine,
+                title = R.string.immersion_subtitle_ocr_engine,
+                summary = R.string.immersion_subtitle_ocr_engine_desc,
+                icon = R.drawable.ic_round_auto_awesome_24,
+                labels = { ctx -> ocrEngineLabels(ctx) },
+                enabled = { PrefManager.getVal(PrefName.ImmersionSubtitleOcrEnabled) },
             ),
             actionRow(
                 id = "immersion_dictionaries",
@@ -112,6 +121,12 @@ object ImmersionScreen : SettingsScreen(
                 summary = R.string.immersion_dictionaries_desc,
                 icon = R.drawable.ic_round_library_books_24,
                 opensScreen = true,
+                current = { ctx ->
+                    val all = ani.dantotsu.immersion.YomitanDictionaryStore.getInstance(ctx).getCachedDictionaries()
+                    val defs = all.count { !it.isFrequency && it.enabled }
+                    val freqs = all.count { it.isFrequency && it.enabled }
+                    "$defs dict(s) • $freqs freq list(s)"
+                },
                 onClick = { host, _ ->
                     DictionaryManagerSheet().show(host.activity.supportFragmentManager, "DictionaryManagerSheet")
                 },
@@ -123,6 +138,15 @@ object ImmersionScreen : SettingsScreen(
                 title = R.string.immersion_manga_auto_ocr,
                 summary = R.string.immersion_manga_auto_ocr_desc,
                 icon = R.drawable.ic_round_image_search_24,
+                refresh = true,
+            ),
+            choiceRow(
+                key = PrefName.ImmersionMangaOcrEngine,
+                title = R.string.immersion_manga_ocr_engine,
+                summary = R.string.immersion_manga_ocr_engine_desc,
+                icon = R.drawable.ic_round_auto_awesome_24,
+                labels = { ctx -> ocrEngineLabels(ctx) },
+                enabled = { PrefManager.getVal(PrefName.ImmersionMangaAutoOcr) },
             ),
             switchRow(
                 key = PrefName.ImmersionMangaSingleTapLookup,
@@ -207,6 +231,23 @@ object ImmersionScreen : SettingsScreen(
                 step = 1f,
                 format = { _, v -> "${v.toInt()} word(s)" },
                 enabled = { PrefManager.getVal<Boolean>(PrefName.ImmersionAnnotationsEnabled) && PrefManager.getVal<Boolean>(PrefName.ImmersionAutoMineEnabled) },
+            ),
+            actionRow(
+                id = "immersion_frequency_dictionaries",
+                title = R.string.immersion_freq_dictionaries,
+                summary = R.string.immersion_freq_dictionaries_desc,
+                icon = R.drawable.ic_round_library_books_24,
+                opensScreen = true,
+                current = { ctx ->
+                    val freqs = ani.dantotsu.immersion.YomitanDictionaryStore.getInstance(ctx)
+                        .getCachedDictionaries()
+                        .filter { it.isFrequency && it.enabled }
+                    if (freqs.isEmpty()) "None imported (tap to add JPDB / Innocent ZIP)"
+                    else freqs.joinToString(", ") { it.title }
+                },
+                onClick = { host, _ ->
+                    DictionaryManagerSheet().show(host.activity.supportFragmentManager, "DictionaryManagerSheet")
+                },
             ),
             Row(
                 id = PrefName.ImmersionAutoMineMaxFreq.name,
@@ -363,6 +404,13 @@ object ImmersionScreen : SettingsScreen(
                 },
             ),
         )),
+    )
+
+    private fun ocrEngineLabels(ctx: android.content.Context): List<String> = listOf(
+        ctx.getString(R.string.immersion_ocr_engine_mlkit),
+        ctx.getString(R.string.immersion_ocr_engine_enhanced),
+        ctx.getString(R.string.immersion_ocr_engine_gemini_flash),
+        ctx.getString(R.string.immersion_ocr_engine_gemini_lite),
     )
 
     private val nyaaCacheLimitChoices = listOf(

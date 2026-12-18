@@ -3,8 +3,10 @@ package ani.dantotsu.media.anime
 import androidx.activity.addCallback
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -43,6 +45,7 @@ import android.os.SystemClock
 import android.provider.Settings.System
 import android.util.Rational
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.OrientationEventListener
 import android.view.View
 import android.view.ViewGroup
@@ -2109,7 +2112,7 @@ class MpvPlayerActivity : AppCompatActivity() {
         autoMineEnabledState.value = PrefManager.getVal(PrefName.ImmersionAutoMineEnabled)
         if (!PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLookupEnabled)) return
 
-        val overlay = ComposeView(this).apply {
+        val subtitleOverlay = ComposeView(this).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 DantotsuTheme {
@@ -2118,10 +2121,73 @@ class MpvPlayerActivity : AppCompatActivity() {
                     val lastAutoMined by autoMineController.lastAutoMinedLabel.collectAsState()
                     val annotationsOn = PrefManager.getVal<Boolean>(PrefName.ImmersionAnnotationsEnabled)
                     val autoMineOn by autoMineEnabledState
-                    val popup by compactPopupState
 
-                    Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
-                        popup?.let { activePopup ->
+                    InteractiveSubtitleOverlay(
+                        subtitleText = liveSub,
+                        controlsVisible = controlsShown,
+                        annotationsEnabled = annotationsOn,
+                        autoMineEnabled = annotationsOn && autoMineOn,
+                        lastAutoMinedLabel = lastAutoMined,
+                        onToggleAutoMine = {
+                            val next = !autoMineEnabledState.value
+                            autoMineEnabledState.value = next
+                            PrefManager.setVal(PrefName.ImmersionAutoMineEnabled, next)
+                            snackString(
+                                getString(if (next) R.string.immersion_auto_mine_on else R.string.immersion_auto_mine_off),
+                                this@MpvPlayerActivity,
+                            )
+                        },
+                        onTapCharacter = { charIdx ->
+                            openSubtitleLookupAt(liveSub, charIdx, exactChar = false)
+                        },
+                        onLongPressCharacter = { charIdx ->
+                            val exact = PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLongPressExact)
+                            openSubtitleLookupAt(liveSub, charIdx, exactChar = exact)
+                        },
+                    )
+                }
+            }
+        }
+        val subtitleParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+        )
+        playerView.addView(subtitleOverlay, subtitleParams)
+
+        // Dedicated touch-isolated overlay for the compact Yomitan dictionary popup:
+        // - Returns false immediately when closed (zero interference with video gestures).
+        // - When open, blocks parent player brightness/volume/seek interception so scrolling up/down
+        //   inside the dictionary scrolls ONLY the definitions smoothly without moving the UI box.
+        // - Tapping outside the popup dismisses it cleanly (just like Yomitan).
+        val popupHost = object : FrameLayout(this@MpvPlayerActivity) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (compactPopupState.value == null) return false
+                parent?.requestDisallowInterceptTouchEvent(true)
+                return super.dispatchTouchEvent(ev)
+            }
+        }
+        val popupCompose = ComposeView(this).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                DantotsuTheme {
+                    val popup by compactPopupState
+                    popup?.let { activePopup ->
+                        androidx.compose.foundation.layout.Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable(
+                                    indication = null,
+                                    interactionSource = remember {
+                                        androidx.compose.foundation.interaction.MutableInteractionSource()
+                                    },
+                                ) {
+                                    compactPopupState.value = null
+                                    if (activePopup.resumeOnDismiss) playerManager.play()
+                                }
+                                .padding(horizontal = 16.dp, vertical = 18.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             CompactDictionaryPopup(
                                 state = activePopup,
                                 onDismiss = {
@@ -2140,41 +2206,32 @@ class MpvPlayerActivity : AppCompatActivity() {
                                     )
                                 },
                                 onNotify = { msg -> snackString(msg, this@MpvPlayerActivity) },
+                                onSelectToken = { newStart, newEnd ->
+                                    compactPopupState.value = activePopup.copy(
+                                        startOffset = newStart,
+                                        endOffset = newEnd,
+                                    )
+                                },
                             )
                         }
-                        InteractiveSubtitleOverlay(
-                            subtitleText = liveSub,
-                            controlsVisible = controlsShown,
-                            annotationsEnabled = annotationsOn,
-                            autoMineEnabled = annotationsOn && autoMineOn,
-                            lastAutoMinedLabel = lastAutoMined,
-                            onToggleAutoMine = {
-                                val next = !autoMineEnabledState.value
-                                autoMineEnabledState.value = next
-                                PrefManager.setVal(PrefName.ImmersionAutoMineEnabled, next)
-                                snackString(
-                                    getString(if (next) R.string.immersion_auto_mine_on else R.string.immersion_auto_mine_off),
-                                    this@MpvPlayerActivity,
-                                )
-                            },
-                            onTapCharacter = { charIdx ->
-                                openSubtitleLookupAt(liveSub, charIdx, exactChar = false)
-                            },
-                            onLongPressCharacter = { charIdx ->
-                                val exact = PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLongPressExact)
-                                openSubtitleLookupAt(liveSub, charIdx, exactChar = exact)
-                            },
-                        )
                     }
                 }
             }
         }
-        val params = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+        popupHost.addView(
+            popupCompose,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
         )
-        playerView.addView(overlay, params)
+        playerView.addView(
+            popupHost,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
         lifecycleScope.launch {
             playerManager.mpvView.currentSubtitleText.collect { text ->
                 if (text.isNotBlank() && PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLookupEnabled)) {
@@ -2242,6 +2299,7 @@ class MpvPlayerActivity : AppCompatActivity() {
                     }
                 } else null
                 val (start, end) = JapaneseLookupEngine.resolveLookupSpan(this@MpvPlayerActivity, sentence, tappedIndex, snap)
+                val tokens = JapaneseLookupEngine.tokenize(this@MpvPlayerActivity, sentence)
                 val useCompact = PrefManager.getVal<Int>(PrefName.ImmersionPopupStyle) == 0
                 withContext(Dispatchers.Main) {
                     if (useCompact) {
@@ -2253,6 +2311,7 @@ class MpvPlayerActivity : AppCompatActivity() {
                             clipWindow = clipWindow,
                             screenshotPath = shotPath,
                             resumeOnDismiss = wasPlaying,
+                            bubbleTokens = tokens,
                         )
                     } else {
                         showDictionaryLookup(sentence, start, if (snap) end else -1, wasPlaying, clipWindow, shotPath)

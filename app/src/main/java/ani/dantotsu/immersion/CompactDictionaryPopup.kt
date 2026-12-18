@@ -1,8 +1,20 @@
 package ani.dantotsu.immersion
 
+import android.annotation.SuppressLint
+import android.content.Context
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,21 +29,21 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -39,12 +51,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.abs
 import ani.dantotsu.ui.theme.PoppinsFamily
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -64,8 +82,24 @@ fun JidoujishoMatchCard(
     onCycleFamiliarity: () -> Unit,
     onMine: () -> Unit,
 ) {
-    val senses = remember(match) { JidoujishoFormatter.parseSenses(match) }
     val headerTags = remember(match) { JidoujishoFormatter.parseMatchTags(match) }
+    val colorScheme = MaterialTheme.colorScheme
+    val glossaryDoc = remember(match, compact, colorScheme) {
+        JidoujishoFormatter.buildInAppGlossaryDocument(
+            match = match,
+            textColorHex = colorScheme.onSurface.toHexCss(),
+            secondaryTextHex = colorScheme.onSurfaceVariant.toHexCss(),
+            primaryHex = colorScheme.primary.toHexCss(),
+            onPrimaryHex = colorScheme.onPrimary.toHexCss(),
+            secondaryContainerHex = colorScheme.secondaryContainer.toHexCss(),
+            onSecondaryContainerHex = colorScheme.onSecondaryContainer.toHexCss(),
+            tertiaryContainerHex = colorScheme.tertiaryContainer.toHexCss(),
+            onTertiaryContainerHex = colorScheme.onTertiaryContainer.toHexCss(),
+            surfaceHighHex = colorScheme.surfaceContainerHigh.toHexCss(),
+            borderHex = colorScheme.outlineVariant.toHexCss(),
+            compact = compact,
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -157,64 +191,112 @@ fun JidoujishoMatchCard(
             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
         )
 
-        val maxSenses = if (compact) 3 else 6
-        senses.take(maxSenses).forEachIndexed { idx, sense ->
-            Column(modifier = Modifier.padding(bottom = if (compact) 4.dp else 6.dp)) {
-                if (sense.posTags.isNotEmpty()) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                        modifier = Modifier.padding(bottom = 3.dp),
-                    ) {
-                        sense.posTags.forEach { pos ->
-                            BadgePill(
-                                text = pos,
-                                bg = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-                                fg = MaterialTheme.colorScheme.onPrimaryContainer,
-                            )
-                        }
-                    }
-                }
-                if (sense.definitions.isNotEmpty()) {
-                    Text(
-                        text = "${idx + 1}. ${sense.definitions.joinToString("; ")}",
-                        fontSize = if (compact) 12.5.sp else 13.5.sp,
-                        lineHeight = if (compact) 18.sp else 19.sp,
-                        fontFamily = PoppinsFamily,
-                        color = MaterialTheme.colorScheme.onSurface,
+        // Authentic Yomitan / Jitendex structured-content renderer (supports ruby furigana,
+        // collapsible <details><summary> examples/forms, tables, badges, notes, xrefs & styles.css).
+        // Uses NonScrollingGlossaryWebView + sandboxed ResizeObserver height bridge so the WebView
+        // sizes itself to the exact content height inside Compose verticalScroll and expands smoothly
+        // whenever the user taps <details><summary>.
+        var contentHeightDp by remember(glossaryDoc) { mutableIntStateOf(if (compact) 64 else 96) }
+        AndroidView(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(contentHeightDp.dp),
+            factory = { ctx ->
+                @SuppressLint("SetJavaScriptEnabled")
+                NonScrollingGlossaryWebView(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
                     )
-                }
-                sense.examples.take(if (compact) 1 else 2).forEach { ex ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.75f))
-                            .padding(horizontal = 8.dp, vertical = 5.dp)
-                    ) {
-                        if (ex.japanese.isNotBlank()) {
-                            Text(
-                                text = ex.japanese,
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                        if (ex.english.isNotBlank()) {
-                            Text(
-                                text = ex.english,
-                                fontSize = 11.5.sp,
-                                fontStyle = FontStyle.Italic,
-                                fontFamily = PoppinsFamily,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    isVerticalScrollBarEnabled = false
+                    isHorizontalScrollBarEnabled = false
+                    isNestedScrollingEnabled = false
+                    overScrollMode = View.OVER_SCROLL_NEVER
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = false
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.blockNetworkLoads = true
+                    settings.builtInZoomControls = false
+                    settings.displayZoomControls = false
+                    addJavascriptInterface(
+                        object {
+                            @JavascriptInterface
+                            fun onHeight(cssHeight: Float) {
+                                val h = cssHeight.toInt().coerceIn(28, 3600)
+                                post {
+                                    if (h != contentHeightDp) contentHeightDp = h
+                                }
+                            }
+                        },
+                        "DantotsuGloss",
+                    )
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean = true
                     }
+                    tag = glossaryDoc
+                    loadDataWithBaseURL("https://yomitan.local/", glossaryDoc, "text/html", "UTF-8", null)
                 }
+            },
+            update = { webView ->
+                if (webView.tag != glossaryDoc) {
+                    webView.tag = glossaryDoc
+                    webView.loadDataWithBaseURL("https://yomitan.local/", glossaryDoc, "text/html", "UTF-8", null)
+                }
+            },
+        )
+    }
+}
+
+/**
+ * WebView that handles taps natively (for collapsible `<details><summary>` sections in Jitendex)
+ * while yielding any vertical/horizontal drag gesture to its parent Compose/NestedScrollView scroller
+ * so scrolling inside the popup dictionary never fights with the WebView or drags the popup container.
+ */
+private class NonScrollingGlossaryWebView(context: Context) : WebView(context) {
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var handedOffToParent = false
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x
+                downY = event.y
+                handedOffToParent = false
+                return super.onTouchEvent(event)
             }
+            MotionEvent.ACTION_MOVE -> {
+                if (handedOffToParent) return false
+                val dx = abs(event.x - downX)
+                val dy = abs(event.y - downY)
+                if (dy > touchSlop || dx > touchSlop) {
+                    handedOffToParent = true
+                    val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                    super.onTouchEvent(cancel)
+                    cancel.recycle()
+                    return false
+                }
+                return super.onTouchEvent(event)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (handedOffToParent) {
+                    handedOffToParent = false
+                    return false
+                }
+                return super.onTouchEvent(event)
+            }
+            else -> return super.onTouchEvent(event)
         }
     }
 }
+
+private fun Color.toHexCss(): String = String.format("#%06X", 0xFFFFFF and this.toArgb())
 
 @Composable
 private fun BadgePill(
@@ -273,7 +355,17 @@ fun CompactDictionaryPopup(
     var famByTerm by remember(state) { mutableStateOf<Map<String, WordFamiliarity>>(emptyMap()) }
     var miningKey by remember(state) { mutableStateOf<String?>(null) }
 
+    val config = LocalConfiguration.current
+    val isLandscape = config.screenWidthDp > config.screenHeightDp
+    val maxListHeight = if (isLandscape) {
+        (config.screenHeightDp * 0.56f).coerceIn(170f, 340f).dp
+    } else {
+        (config.screenHeightDp * 0.34f).coerceIn(210f, 340.dp.value).dp
+    }
+    val scrollState = rememberScrollState()
+
     LaunchedEffect(state) {
+        scrollState.scrollTo(0)
         loading = true
         val resolvedEnd = if (state.endOffset > state.startOffset) state.endOffset else null
         matches = withContext(Dispatchers.IO) {
@@ -290,13 +382,20 @@ fun CompactDictionaryPopup(
     }
 
     Surface(
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-        shadowElevation = 10.dp,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
+        shadowElevation = 12.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier
-            .widthIn(min = 280.dp, max = 460.dp)
-            .fillMaxWidth(0.92f)
-            .padding(bottom = 8.dp),
+            .widthIn(min = 290.dp, max = if (isLandscape) 520.dp else 460.dp)
+            .fillMaxWidth(if (isLandscape) 0.72f else 0.92f)
+            .padding(bottom = 8.dp)
+            // Consume residual taps/drags inside the popup so touches never leak to the video/manga layer underneath.
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = {},
+            ),
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             Row(
@@ -312,25 +411,61 @@ fun CompactDictionaryPopup(
                 } else {
                     matches.firstOrNull()?.term ?: "Lookup"
                 }
-                Text(
-                    text = if (state.isFuriganaLookup) "ルビ · $headText" else headText,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    TextButton(
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        onClick = onOpenFullSheet,
-                    ) {
-                        Text("Expand", fontSize = 12.sp, fontFamily = PoppinsFamily)
+                Row(
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = if (state.isFuriganaLookup) "ルビ · $headText" else headText,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (matches.size > 1) {
+                        Text(
+                            text = "${matches.size} results",
+                            fontSize = 10.5.sp,
+                            fontFamily = PoppinsFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
                     }
-                    TextButton(
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        onClick = onDismiss,
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        onClick = onOpenFullSheet,
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f),
                     ) {
-                        Text("✕", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "Full",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = PoppinsFamily,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    Surface(
+                        onClick = onDismiss,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "✕",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
@@ -426,13 +561,16 @@ fun CompactDictionaryPopup(
                     )
                 }
                 else -> {
-                    LazyColumn(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 220.dp),
+                            .heightIn(max = maxListHeight)
+                            .clipToBounds()
+                            .verticalScroll(scrollState)
+                            .padding(top = 4.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        itemsIndexed(matches, key = { idx, m -> "${idx}_${m.dictionaryTitle}_${m.term}_${m.reading}" }) { idx, match ->
+                        matches.take(8).forEachIndexed { idx, match ->
                             val itemKey = "${idx}_${match.term}"
                             val fam = famByTerm[match.term] ?: WordFamiliarity.UNKNOWN
                             JidoujishoMatchCard(
@@ -473,6 +611,10 @@ fun CompactDictionaryPopup(
                                                 clipWindow = state.clipWindow,
                                                 screenshotPath = state.screenshotPath,
                                                 frequencyDisplay = match.frequency?.let { "${it.dictionaryTitle} #${it.display}" },
+                                                matchedSurface = match.matchedSurface,
+                                                dictionaryTitle = match.dictionaryTitle,
+                                                tags = match.tags,
+                                                frequencyRank = match.frequency?.rank,
                                             ),
                                         )
                                         withContext(Dispatchers.Main) {

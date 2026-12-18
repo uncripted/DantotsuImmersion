@@ -206,4 +206,8 @@
 -keep class ani.dantotsu.connections.subtitles.JimakuEntry$$serializer { *; }
 -keep class ani.dantotsu.connections.subtitles.JimakuFile { *; }
 -keep class ani.dantotsu.connections.subtitles.JimakuFile$$serializer { *; }
+-keepattributes JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
 
