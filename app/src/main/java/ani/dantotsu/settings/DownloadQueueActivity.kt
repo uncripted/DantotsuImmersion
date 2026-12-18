@@ -301,10 +301,15 @@ class DownloadQueueActivity : AppCompatActivity() {
         onToggleExpand: () -> Unit,
     ) {
         val isCached = entry.state == NyaaDownloadState.CACHED
+        val isStreamingReady = entry.state == NyaaDownloadState.STREAMING && entry.readyPages > 0 && !entry.isAnime
         val isActive = entry.isActive
         val isFailed = entry.state == NyaaDownloadState.FAILED || entry.state == NyaaDownloadState.CANCELLED
 
         fun openEntry() {
+            if (isStreamingReady) {
+                NyaaMediaLauncher.openStreamingManga(this@DownloadQueueActivity, entry)
+                return
+            }
             if (!isCached) return
             if (entry.isAnime) {
                 NyaaMediaLauncher.openAnimeVideo(
@@ -331,7 +336,7 @@ class DownloadQueueActivity : AppCompatActivity() {
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 6.dp)
                 .clip(RoundedCornerShape(16.dp))
-                .clickable(enabled = isCached, onClick = ::openEntry),
+                .clickable(enabled = isCached || isStreamingReady, onClick = ::openEntry),
         ) {
             Column(Modifier.padding(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -366,6 +371,11 @@ class DownloadQueueActivity : AppCompatActivity() {
                                 val statusLabel = when (entry.state) {
                                     NyaaDownloadState.QUEUED -> getString(R.string.nyaa_status_connecting)
                                     NyaaDownloadState.EXTRACTING -> getString(R.string.nyaa_status_extracting)
+                                    NyaaDownloadState.STREAMING -> {
+                                        val spd = if (entry.speedBytesPerSec > 0L) " • ${SizeFormatter.formatBytes(entry.speedBytesPerSec)}/s" else ""
+                                        val prs = if (entry.peers > 0) " • ${entry.peers}p" else ""
+                                        "Streaming ${entry.readyPages}/${entry.expectedPages}p$spd$prs"
+                                    }
                                     else -> {
                                         val dl = SizeFormatter.formatBytes(entry.downloadedBytes)
                                         val tot = SizeFormatter.formatBytes(entry.totalBytes)
@@ -391,6 +401,24 @@ class DownloadQueueActivity : AppCompatActivity() {
 
                     when {
                         isActive -> {
+                            if (isStreamingReady) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .height(28.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable(onClick = ::openEntry),
+                                ) {
+                                    Box(Modifier.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+                                        Text(
+                                            stringResource(R.string.nyaa_explorer_read),
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 11.sp),
+                                        )
+                                    }
+                                }
+                            }
                             IconButton(onClick = { viewModel.cancelNyaaDownload(entry.id) }) {
                                 Icon(painterResource(R.drawable.ic_circle_cancel), null, tint = MaterialTheme.colorScheme.error)
                             }

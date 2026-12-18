@@ -343,11 +343,11 @@ class NyaaTorrentExplorerSheet : ComposeBottomSheetFragment() {
             }
         }
 
-        // Auto-open chapter when a download triggered from this sheet finishes
+        // Auto-open chapter IMMEDIATELY as soon as Page 1 is ready (sequential streaming) or full cache completes
         LaunchedEffect(allCacheEntries, pendingAutoOpenId) {
             val targetId = pendingAutoOpenId ?: return@LaunchedEffect
             val entry = entriesById[targetId] ?: return@LaunchedEffect
-            if (entry.state == NyaaDownloadState.CACHED) {
+            if (entry.isReadableNow) {
                 pendingAutoOpenId = null
                 if (entry.isAnime) {
                     NyaaMediaLauncher.openAnimeVideo(
@@ -361,6 +361,8 @@ class NyaaTorrentExplorerSheet : ComposeBottomSheetFragment() {
                         fallbackNativeTitle = entry.mediaNativeTitle,
                         fallbackCover = entry.mediaCover,
                     )
+                } else if (entry.state == NyaaDownloadState.STREAMING) {
+                    NyaaMediaLauncher.openStreamingManga(context, entry, boundMedia)
                 } else if (entry.subChapters.size > 1) {
                     expandedCachedEntries = expandedCachedEntries + entry.id
                     snackString(context.getString(R.string.nyaa_explorer_volume_split_ready, entry.subChapters.size))
@@ -985,6 +987,8 @@ class NyaaTorrentExplorerSheet : ComposeBottomSheetFragment() {
                                                         onPrimaryAction = {
                                                             if (entry != null && entry.state == NyaaDownloadState.CACHED) {
                                                                 NyaaMediaLauncher.openCachedManga(context, entry, 0, boundMedia)
+                                                            } else if (entry != null && entry.state == NyaaDownloadState.STREAMING && entry.readyPages > 0) {
+                                                                NyaaMediaLauncher.openStreamingManga(context, entry, boundMedia)
                                                             } else {
                                                                 val started = cacheManager.enqueueZipSliceDownload(
                                                                     infoHash = resolvedHash,
@@ -1029,6 +1033,8 @@ class NyaaTorrentExplorerSheet : ComposeBottomSheetFragment() {
                                                         onPrimaryAction = {
                                                             if (entry != null && entry.state == NyaaDownloadState.CACHED) {
                                                                 NyaaMediaLauncher.openCachedManga(context, entry, 0, boundMedia)
+                                                            } else if (entry != null && entry.state == NyaaDownloadState.STREAMING && entry.readyPages > 0) {
+                                                                NyaaMediaLauncher.openStreamingManga(context, entry, boundMedia)
                                                             } else {
                                                                 val started = cacheManager.enqueueDownload(
                                                                     infoHash = resolvedHash,
@@ -1398,6 +1404,7 @@ class NyaaTorrentExplorerSheet : ComposeBottomSheetFragment() {
         onDelete: () -> Unit,
     ) {
         val isCached = entry?.state == NyaaDownloadState.CACHED
+        val isStreamingReady = entry?.state == NyaaDownloadState.STREAMING && entry.readyPages > 0
         val isActive = entry?.isActive == true
         val isFailed = entry?.state == NyaaDownloadState.FAILED || entry?.state == NyaaDownloadState.CANCELLED
         val subChevron by animateFloatAsState(if (subChaptersExpanded) 90f else 0f, label = "sub_chevron")
@@ -1418,7 +1425,7 @@ class NyaaTorrentExplorerSheet : ComposeBottomSheetFragment() {
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .clickable(enabled = !isActive, onClick = onPrimaryAction),
+                    .clickable(enabled = !isActive || isStreamingReady, onClick = onPrimaryAction),
             ) {
                 Column(Modifier.padding(horizontal = 11.dp, vertical = 10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1463,6 +1470,14 @@ class NyaaTorrentExplorerSheet : ComposeBottomSheetFragment() {
 
                         when {
                             isActive -> {
+                                if (isStreamingReady) {
+                                    ActionPill(
+                                        label = stringResource(R.string.nyaa_explorer_read),
+                                        filled = true,
+                                        onClick = onPrimaryAction,
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                }
                                 IconButton(onClick = onCancel, modifier = Modifier.size(34.dp)) {
                                     Icon(
                                         painterResource(R.drawable.ic_circle_cancel),
@@ -1569,6 +1584,11 @@ class NyaaTorrentExplorerSheet : ComposeBottomSheetFragment() {
                         val statusLine = when (entry.state) {
                             NyaaDownloadState.QUEUED -> stringResource(R.string.nyaa_status_connecting)
                             NyaaDownloadState.EXTRACTING -> stringResource(R.string.nyaa_status_extracting)
+                            NyaaDownloadState.STREAMING -> {
+                                val spd = if (entry.speedBytesPerSec > 0L) " · ${SizeFormatter.formatBytes(entry.speedBytesPerSec)}/s" else ""
+                                val peers = if (entry.peers > 0) " · ${entry.peers} peers" else ""
+                                "Streaming · ${entry.readyPages}/${entry.expectedPages}p$spd$peers"
+                            }
                             else -> {
                                 val dl = SizeFormatter.formatBytes(entry.downloadedBytes)
                                 val tot = SizeFormatter.formatBytes(entry.totalBytes)

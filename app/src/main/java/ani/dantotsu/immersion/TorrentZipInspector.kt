@@ -446,6 +446,53 @@ object TorrentZipInspector {
     }
 
     /**
+     * Extracts ONE single [RemoteZipEntry] atomically (`outFile.tmp` -> `outFile`) from
+     * [sparseZipFile] so individual manga pages can stream into `MangaReaderActivity` as soon
+     * as their pieces finish downloading.
+     */
+    fun extractSingleEntryToFile(
+        sparseZipFile: File,
+        entry: RemoteZipEntry,
+        outFile: File,
+    ): Boolean {
+        if (!sparseZipFile.exists() || entry.isDirectory) return false
+        return try {
+            outFile.parentFile?.mkdirs()
+            val tmpFile = File(outFile.parentFile, "${outFile.name}.tmp")
+            val ioBuf = ByteArray(32 * 1024)
+            RandomAccessFile(sparseZipFile, "r").use { raf ->
+                if (entry.localHeaderOffset + 30L > raf.length()) return false
+                raf.seek(entry.localHeaderOffset)
+                val hdr = ByteArray(30)
+                raf.readFully(hdr)
+                val hb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+                if (hb.int != SIG_LOCAL_HEADER) return false
+                val lNameLen = hb.getShort(26).toInt() and 0xFFFF
+                val lExtraLen = hb.getShort(28).toInt() and 0xFFFF
+                val dataOffset = entry.localHeaderOffset + 30L + lNameLen + lExtraLen
+                if (dataOffset + entry.compressedSize > raf.length()) return false
+                raf.seek(dataOffset)
+                writeEntryPayload(raf, entry.compressedSize, entry.compressionMethod, tmpFile, ioBuf)
+            }
+            if (tmpFile.length() <= 0L) {
+                tmpFile.delete()
+                return false
+            }
+            if (!tmpFile.renameTo(outFile)) {
+                outFile.delete()
+                if (!tmpFile.renameTo(outFile)) {
+                    tmpFile.copyTo(outFile, overwrite = true)
+                    tmpFile.delete()
+                }
+            }
+            true
+        } catch (e: Exception) {
+            Logger.log("TorrentZipInspector: extractSingleEntry failed (${entry.name}): ${e.message}")
+            false
+        }
+    }
+
+    /**
      * Extracts ONLY [entries] directly from [sparseZipFile] using random-access seeks, writing
      * image files straight to [targetDir] or unpacking nested archives (`.zip`/`.cbz`/`.rar`/`.7z`)
      * via [nestedArchiveExtractor].

@@ -33,6 +33,7 @@ import java.io.File
 object NyaaMediaLauncher {
 
     const val LOCAL_DIR_PREFIX = "nyaa-local-dir|"
+    const val STREAM_PAGE_PREFIX = "nyaa-stream-page://"
 
     fun loadImagesFromDirectory(dirPath: String): List<MangaImage> {
         val dir = File(dirPath)
@@ -49,6 +50,90 @@ object NyaaMediaLauncher {
                 page = Page(idx, path, path),
             )
         }
+    }
+
+    /**
+     * Opens a sequentially streaming Nyaa manga chapter/volume IMMEDIATELY (as soon as Page 1 is
+     * ready!) while remaining pages continue downloading & caching in the background.
+     * Pages resolve through `BaseImageAdapter` -> `NyaaCacheManager.awaitStreamedPage(...)`,
+     * which also boosts BitTorrent deadlines on-demand if the user skips ahead with the slider!
+     */
+    fun openStreamingManga(
+        context: Context,
+        entry: NyaaCacheEntry,
+        existingMedia: Media? = null,
+    ): Boolean {
+        if (entry.state == NyaaDownloadState.CACHED) {
+            return openCachedManga(context, entry, 0, existingMedia)
+        }
+        val pageCount = entry.expectedPages.coerceAtLeast(entry.readyPages)
+        if (pageCount <= 0) {
+            snackString("Waiting for first page…")
+            return false
+        }
+
+        val numStr = extractChapterNumber(entry.itemTitle) ?: "1"
+        val link = "$STREAM_PAGE_PREFIX${entry.id}"
+        val sChap = SChapter.create().apply {
+            name = entry.itemTitle
+            url = link
+            chapter_number = numStr.toFloatOrNull() ?: 1f
+            scanlator = "Nyaa RAW (Streaming)"
+        }
+        val chapter = MangaChapter(
+            number = numStr,
+            link = link,
+            title = entry.itemTitle,
+            scanlator = "Nyaa RAW (Streaming)",
+            sChapter = sChap,
+        )
+        val streamImages = List(pageCount) { idx ->
+            val pageUrl = "$STREAM_PAGE_PREFIX${entry.id}/$idx"
+            MangaImage(
+                url = FileUrl(pageUrl),
+                useTransformation = false,
+                page = Page(idx, pageUrl, pageUrl),
+            )
+        }
+        chapter.addImages(streamImages)
+
+        val chaptersMap = LinkedHashMap<String, MangaChapter>().apply {
+            put(chapter.uniqueNumber(), chapter)
+        }
+        val readerMedia = if (existingMedia != null) {
+            existingMedia.copy(
+                manga = (existingMedia.manga ?: Manga(totalChapters = 1)).copy(
+                    chapters = chaptersMap,
+                    selectedChapter = chapter,
+                ),
+                selected = existingMedia.selected ?: Selected(),
+            )
+        } else {
+            Media(
+                manga = Manga(
+                    totalChapters = 1,
+                    chapters = chaptersMap,
+                    selectedChapter = chapter,
+                ),
+                id = if (entry.mediaId > 0) entry.mediaId else entry.id.hashCode(),
+                name = entry.mediaTitle.ifBlank { entry.torrentTitle },
+                nameRomaji = entry.mediaTitle.ifBlank { entry.torrentTitle },
+                userPreferredName = entry.mediaTitle.ifBlank { entry.torrentTitle },
+                nameNative = entry.mediaNativeTitle,
+                cover = entry.mediaCover.takeIf { it.isNotBlank() },
+                isAdult = false,
+                format = "MANGA",
+                countryOfOrigin = "JP",
+                selected = Selected(),
+            )
+        }
+
+        MediaSingleton.media = readerMedia
+        val intent = Intent(context, MangaReaderActivity::class.java).apply {
+            if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        return true
     }
 
     /**

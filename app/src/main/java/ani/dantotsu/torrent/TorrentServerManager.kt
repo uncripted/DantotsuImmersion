@@ -1003,6 +1003,94 @@ class TorrentServerManager(private val context: Context) {
     }
 
     /**
+     * Prioritizes ONLY [orderedPieces] in exact reading order (`orderedPieces[0]` first with
+     * deadline 0ms, then ascending deadlines) while keeping every other piece at [Priority.IGNORE].
+     * Used for sequential page-by-page manga streaming inside giant ZIPs or image-folder torrents.
+     */
+    @Synchronized
+    fun prioritizeSequentialPieces(
+        infoHash: String,
+        fileIndex: Int,
+        orderedPieces: List<Int>,
+        fallbackMagnet: String? = null,
+    ): Boolean {
+        val normHash = infoHash.trim().uppercase(Locale.US)
+        if (!HEX_HASH_REGEX.matches(normHash) || !sessionManager.isRunning) return false
+        val handle = sessionManager.find(Sha1Hash.parseHex(normHash))?.takeIf { it.isValid } ?: return false
+        val ti = handle.torrentFile() ?: return false
+        val numPieces = ti.numPieces()
+        if (numPieces <= 0) return false
+
+        if (orderedPieces.isNotEmpty() && fileIndex in 0 until ti.numFiles()) {
+            val currentFilePrio = runCatching { handle.filePriority(fileIndex) }.getOrNull()
+            if (currentFilePrio == null || currentFilePrio == Priority.IGNORE) {
+                val filePriorities = Priority.array(Priority.IGNORE, ti.numFiles())
+                filePriorities[fileIndex] = Priority.DEFAULT
+                handle.prioritizeFiles(filePriorities)
+                runCatching { Thread.sleep(80) }
+            }
+        }
+
+        val piecePriorities = Priority.array(Priority.IGNORE, numPieces)
+        val distinctOrdered = orderedPieces.asSequence().filter { it in 0 until numPieces }.distinct().toList()
+        for (p in distinctOrdered) {
+            piecePriorities[p] = Priority.TOP_PRIORITY
+        }
+        handle.prioritizePieces(piecePriorities)
+        runCatching { handle.clearPieceDeadlines() }
+        // Prioritize the leading window aggressively so Page 1..5 land in ~1-2 seconds
+        distinctOrdered.take(48).forEachIndexed { order, p ->
+            if (!handle.havePiece(p)) {
+                runCatching { handle.setPieceDeadline(p, (order * 90).coerceAtMost(25_000)) }
+            }
+        }
+        if (distinctOrdered.isNotEmpty()) {
+            val existingPeers = runCatching { handle.status().numPeers() }.getOrDefault(0)
+            if (existingPeers == 0) {
+                attachMagnetTrackers(handle, fallbackMagnet ?: sourceFor(normHash))
+            }
+            handle.resume()
+        }
+        markUsed()
+        return true
+    }
+
+    /**
+     * Immediately bumps [urgentPieces] to front-of-queue deadlines (`0ms, 40ms, ...`) when the user
+     * skips ahead in the manga reader slider, without disrupting the rest of the sequential download.
+     */
+    fun boostPiecesImmediate(infoHash: String, urgentPieces: List<Int>) {
+        val normHash = infoHash.trim().uppercase(Locale.US)
+        if (!HEX_HASH_REGEX.matches(normHash) || !sessionManager.isRunning) return
+        val handle = runCatching { sessionManager.find(Sha1Hash.parseHex(normHash)) }.getOrNull() ?: return
+        if (!handle.isValid) return
+        val numPieces = handle.torrentFile()?.numPieces() ?: return
+        urgentPieces.asSequence().filter { it in 0 until numPieces }.distinct().forEachIndexed { idx, p ->
+            if (!handle.havePiece(p)) {
+                runCatching {
+                    handle.piecePriority(p, Priority.TOP_PRIORITY)
+                    handle.setPieceDeadline(p, idx * 40)
+                }
+            }
+        }
+    }
+
+    /** Returns the subset of [pieces] currently verified on disk (`havePiece == true`). */
+    fun getCompletedPieces(infoHash: String, pieces: Set<Int>): Set<Int> {
+        if (pieces.isEmpty() || !sessionManager.isRunning) return emptySet()
+        val normHash = infoHash.trim().uppercase(Locale.US)
+        if (!HEX_HASH_REGEX.matches(normHash)) return emptySet()
+        val handle = runCatching { sessionManager.find(Sha1Hash.parseHex(normHash)) }.getOrNull() ?: return emptySet()
+        if (!handle.isValid) return emptySet()
+        val numPieces = handle.torrentFile()?.numPieces() ?: return emptySet()
+        val done = HashSet<Int>()
+        for (p in pieces) {
+            if (p in 0 until numPieces && handle.havePiece(p)) done.add(p)
+        }
+        return done
+    }
+
+    /**
      * Inspects a `.torrent` file list without starting any payload download.
      * For HTTP(S) `.torrent` URLs (such as Nyaa RSS links), parses metadata directly in ~300ms
      * without even touching the BitTorrent swarm. Falls back to cached metadata or magnet metadata.

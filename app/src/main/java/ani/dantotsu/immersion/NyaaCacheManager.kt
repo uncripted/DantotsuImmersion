@@ -10,6 +10,7 @@ import ani.dantotsu.util.Logger
 import me.zhanghai.android.libarchive.Archive
 import me.zhanghai.android.libarchive.ArchiveEntry
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import uy.kohesive.injekt.Injekt
@@ -39,6 +41,7 @@ import java.util.zip.ZipInputStream
 enum class NyaaDownloadState {
     QUEUED,
     DOWNLOADING,
+    STREAMING,
     EXTRACTING,
     CACHED,
     FAILED,
@@ -85,15 +88,24 @@ data class NyaaCacheEntry(
     val lastAccessedAtMs: Long,
     val pinned: Boolean,
     val errorMessage: String? = null,
+    val readyPages: Int = 0,
+    val expectedPages: Int = 0,
 ) {
     val isActive: Boolean
         get() = state == NyaaDownloadState.QUEUED ||
             state == NyaaDownloadState.DOWNLOADING ||
+            state == NyaaDownloadState.STREAMING ||
             state == NyaaDownloadState.EXTRACTING
+
+    val isReadableNow: Boolean
+        get() = state == NyaaDownloadState.CACHED ||
+            (state == NyaaDownloadState.STREAMING && readyPages > 0)
 
     val progressFraction: Float
         get() = when {
             state == NyaaDownloadState.CACHED -> 1f
+            expectedPages > 0 && state == NyaaDownloadState.STREAMING ->
+                (readyPages.toFloat() / expectedPages.toFloat()).coerceIn(0f, 1f)
             totalBytes > 0L -> (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
             else -> 0f
         }
@@ -102,7 +114,7 @@ data class NyaaCacheEntry(
         get() = (progressFraction * 100f).toInt().coerceIn(0, 100)
 
     val totalPages: Int
-        get() = subChapters.sumOf { it.pageCount }
+        get() = subChapters.sumOf { it.pageCount }.takeIf { it > 0 } ?: expectedPages
 }
 
 /**
@@ -133,11 +145,78 @@ class NyaaCacheManager private constructor(private val appContext: Context) {
     private val activePiecesByHash = ConcurrentHashMap<String, MutableMap<String, Set<Int>>>()
     // entryId -> original ZipSlice params so Retry works cleanly for ZIP slices too
     private val zipSliceRetryMeta = ConcurrentHashMap<String, ZipSliceRequest>()
+    // entryId -> live sequential page-by-page stream controller for MangaReaderActivity
+    private val activePageStreams = ConcurrentHashMap<String, ActivePageStream>()
 
     private data class ZipSliceRequest(
         val parentFileIndex: Int,
         val entries: List<RemoteZipEntry>,
     )
+
+    private class ActivePageStream(
+        val entryId: String,
+        val pageCount: Int,
+        val cacheDir: File,
+        val pageExts: Array<String>,
+        val waiters: Array<CompletableDeferred<File?>>,
+        val onSeekPage: (Int) -> Unit,
+    ) {
+        fun expectedFile(pageIndex: Int): File =
+            File(cacheDir, String.format(Locale.US, "%05d.%s", pageIndex, pageExts[pageIndex]))
+
+        fun completePage(pageIndex: Int, file: File) {
+            if (pageIndex in waiters.indices) {
+                waiters[pageIndex].complete(file)
+            }
+        }
+
+        fun failRemaining() {
+            for (w in waiters) {
+                if (!w.isCompleted) w.complete(null)
+            }
+        }
+    }
+
+    /**
+     * Resolves a `"nyaa-stream-page://<entryId>/<pageIndex>"` URL into a local image [File].
+     * - Returns immediately (`<0.1ms`) if that page is already extracted on disk.
+     * - If still downloading sequentially, immediately boosts that page (and the next 3 pages)
+     *   to front-of-queue BitTorrent deadlines and suspends cleanly until the page is written.
+     */
+    suspend fun awaitStreamedPage(streamUrl: String, timeoutMs: Long = 45_000L): File? {
+        if (!streamUrl.startsWith(NyaaMediaLauncher.STREAM_PAGE_PREFIX)) return null
+        val rest = streamUrl.removePrefix(NyaaMediaLauncher.STREAM_PAGE_PREFIX)
+        val sep = rest.lastIndexOf('/')
+        if (sep <= 0) return null
+        val entryId = rest.substring(0, sep)
+        val pageIndex = rest.substring(sep + 1).toIntOrNull() ?: return null
+        if (pageIndex < 0) return null
+
+        // 1. Live sequential stream path
+        val stream = activePageStreams[entryId]
+        if (stream != null && pageIndex in 0 until stream.pageCount) {
+            val f = stream.expectedFile(pageIndex)
+            if (f.exists() && f.length() > 0L) return f
+            stream.onSeekPage(pageIndex)
+            return withTimeoutOrNull(timeoutMs) { stream.waiters[pageIndex].await() }
+        }
+
+        // 2. Post-completion / persistent cache fallback (after stream transitioned to CACHED)
+        val entry = getEntry(entryId)
+        val dir = when {
+            entry != null && entry.subChapters.isNotEmpty() -> File(entry.subChapters.first().dirPath)
+            entry != null && entry.localPath.isNotBlank() -> File(entry.localPath)
+            else -> File(cacheRoot, entryId)
+        }
+        if (dir.isDirectory) {
+            val files = dir.listFiles()
+                ?.filter { it.isFile && NyaaTorrentTreeBuilder.isSupportedImage(it.name) }
+                ?.sortedWith(compareBy(NyaaTorrentTreeBuilder.NATURAL_COMPARATOR) { it.name })
+                ?: emptyList()
+            files.getOrNull(pageIndex)?.takeIf { it.exists() && it.length() > 0L }?.let { return it }
+        }
+        return null
+    }
 
     private val _entriesFlow = MutableStateFlow<List<NyaaCacheEntry>>(emptyList())
     val entriesFlow: StateFlow<List<NyaaCacheEntry>> = _entriesFlow.asStateFlow()
@@ -255,8 +334,189 @@ class NyaaCacheManager private constructor(private val appContext: Context) {
         )
 
         upsertEntry(entry, persist = true)
-        launchDownloadJob(entry, onCompleted)
+        if (kind == NyaaItemKind.MANGA_IMAGE_FOLDER && fileIndices.isNotEmpty()) {
+            launchSequentialImageFolderJob(entry, onCompleted)
+        } else {
+            launchDownloadJob(entry, onCompleted)
+        }
         return entry
+    }
+
+    /**
+     * Sequentially streams a loose-image folder torrent (e.g. `Ch 001/001.jpg..024.jpg`):
+     * opens `MangaReaderActivity` as soon as Page 1 completes while streaming the remaining
+     * pages sequentially in the background and caching them permanently.
+     */
+    private fun launchSequentialImageFolderJob(
+        initial: NyaaCacheEntry,
+        onCompleted: ((NyaaCacheEntry) -> Unit)?,
+    ) {
+        val job = scope.launch {
+            val id = initial.id
+            val hash = initial.infoHash
+            val pageCount = initial.fileIndices.size
+            val targetDir = File(cacheRoot, id).apply { mkdirs() }
+            val pageExts = Array(pageCount) { "jpg" }
+            val waiters = Array(pageCount) { CompletableDeferred<File?>() }
+            val copiedMask = BooleanArray(pageCount)
+            var readyCount = 0
+
+            val stream = ActivePageStream(
+                entryId = id,
+                pageCount = pageCount,
+                cacheDir = targetDir,
+                pageExts = pageExts,
+                waiters = waiters,
+                onSeekPage = {},
+            )
+            activePageStreams[id] = stream
+
+            try {
+                TorrentServerService.start()
+                val torrentManager = Injekt.get<TorrentServerManager>()
+                val mergedIndices = registerActiveIndices(hash, id, initial.fileIndices.toSet())
+                upsertEntry(
+                    initial.copy(
+                        state = NyaaDownloadState.DOWNLOADING,
+                        localPath = targetDir.absolutePath,
+                        readyPages = 0,
+                        expectedPages = pageCount,
+                        errorMessage = null,
+                    ),
+                    persist = false,
+                )
+                val handle = torrentManager.ensureSelectiveDownload(
+                    url = initial.torrentUrl,
+                    infoHash = hash,
+                    fileIndices = mergedIndices,
+                    title = initial.torrentTitle,
+                    fallbackMagnet = initial.magnetUrl,
+                ) ?: throw IllegalStateException("Could not initialize torrent download")
+
+                val queryHash = handle.infoHash().toHex().uppercase(Locale.US).ifBlank { hash }
+                val storage = handle.torrentFile()?.files()
+                if (storage != null) {
+                    initial.fileIndices.forEachIndexed { idx, fileIdx ->
+                        if (fileIdx in 0 until storage.numFiles()) {
+                            val ext = NyaaTorrentTreeBuilder.extensionOf(storage.filePath(fileIdx)).ifBlank { "jpg" }
+                            pageExts[idx] = ext
+                        }
+                    }
+                }
+
+                var lastProgressBytes = -1L
+                var stallStartMs = System.currentTimeMillis()
+                var lastEmitMs = 0L
+
+                while (isActive && readyCount < pageCount) {
+                    val stats = torrentManager.getFilesTransferProgress(queryHash, initial.fileIndices)
+                    if (stats != null) {
+                        val fileProgArr = runCatching { handle.fileProgress() }.getOrNull()
+                        val ti = handle.torrentFile()
+                        var newlyReady = 0
+                        if (fileProgArr != null && ti != null) {
+                            val st = ti.files()
+                            for (i in 0 until pageCount) {
+                                if (copiedMask[i]) continue
+                                val fIdx = initial.fileIndices[i]
+                                if (fIdx !in 0 until st.numFiles()) continue
+                                val fSize = st.fileSize(fIdx)
+                                val fDone = fileProgArr.getOrNull(fIdx) ?: 0L
+                                val srcFile = stats.localFiles.getOrNull(i)
+                                if (fSize > 0L && fDone >= fSize && srcFile != null && srcFile.exists()) {
+                                    val dest = stream.expectedFile(i)
+                                    val tmp = File(targetDir, "${dest.name}.tmp")
+                                    srcFile.copyTo(tmp, overwrite = true)
+                                    if (!tmp.renameTo(dest)) {
+                                        dest.delete()
+                                        tmp.renameTo(dest)
+                                    }
+                                    copiedMask[i] = true
+                                    stream.completePage(i, dest)
+                                    readyCount++
+                                    newlyReady++
+                                }
+                            }
+                        }
+
+                        val now = System.currentTimeMillis()
+                        if (stats.downloadedBytes > lastProgressBytes || newlyReady > 0) {
+                            lastProgressBytes = stats.downloadedBytes
+                            stallStartMs = now
+                        }
+                        if (newlyReady > 0 || (now - lastEmitMs >= 350L)) {
+                            lastEmitMs = now
+                            upsertEntry(
+                                (getEntry(id) ?: initial).copy(
+                                    state = if (copiedMask[0]) NyaaDownloadState.STREAMING else NyaaDownloadState.DOWNLOADING,
+                                    downloadedBytes = stats.downloadedBytes,
+                                    totalBytes = if (stats.totalBytes > 0L) stats.totalBytes else initial.totalBytes,
+                                    speedBytesPerSec = stats.downloadRateBytesPerSec,
+                                    peers = stats.numPeers,
+                                    seeds = stats.numSeeds,
+                                    localPath = targetDir.absolutePath,
+                                    readyPages = readyCount,
+                                    expectedPages = pageCount,
+                                ),
+                                persist = false,
+                            )
+                        }
+                        if (stats.isFinished && readyCount >= pageCount) break
+                        if (stats.downloadedBytes == 0L && stats.numPeers == 0 && (now - stallStartMs) > 90_000L) {
+                            throw IllegalStateException("No active seeders/peers found (timed out)")
+                        }
+                    } else if ((System.currentTimeMillis() - stallStartMs) > 45_000L) {
+                        throw IllegalStateException("Torrent session stopped unexpectedly")
+                    }
+                    delay(250L)
+                }
+
+                if (!isActive) throw CancellationException()
+
+                val subs = collectExtractedSubChapters(targetDir, initial.itemTitle)
+                if (subs.isEmpty()) throw IllegalStateException("No readable manga images extracted")
+                val diskSize = computeDirSize(targetDir)
+                val cachedEntry = (getEntry(id) ?: initial).copy(
+                    state = NyaaDownloadState.CACHED,
+                    downloadedBytes = diskSize,
+                    totalBytes = diskSize,
+                    speedBytesPerSec = 0L,
+                    peers = 0,
+                    seeds = 0,
+                    localPath = targetDir.absolutePath,
+                    subChapters = subs,
+                    sizeBytes = diskSize,
+                    lastAccessedAtMs = System.currentTimeMillis(),
+                    errorMessage = null,
+                    readyPages = readyCount,
+                    expectedPages = pageCount,
+                )
+                releaseActiveIndices(hash, id, realHash = queryHash)
+                upsertEntry(cachedEntry, persist = true)
+                enforceStoragePolicy()
+                onCompleted?.invoke(cachedEntry)
+            } catch (_: CancellationException) {
+                releaseActiveIndices(hash, id)
+            } catch (e: Exception) {
+                Logger.log("NyaaCacheManager image folder stream error ($id): ${e.message}")
+                releaseActiveIndices(hash, id)
+                upsertEntry(
+                    (getEntry(id) ?: initial).copy(
+                        state = NyaaDownloadState.FAILED,
+                        speedBytesPerSec = 0L,
+                        peers = 0,
+                        seeds = 0,
+                        errorMessage = e.message ?: "Streaming failed",
+                    ),
+                    persist = true,
+                )
+            } finally {
+                stream.failRemaining()
+                activePageStreams.remove(id)
+                activeJobs.remove(id)
+            }
+        }
+        activeJobs[initial.id] = job
     }
 
     fun retry(id: String, onCompleted: ((NyaaCacheEntry) -> Unit)? = null) {
@@ -367,8 +627,255 @@ class NyaaCacheManager private constructor(private val appContext: Context) {
             errorMessage = null,
         )
         upsertEntry(entry, persist = true)
-        launchZipSliceJob(entry, parentFileIndex, remoteEntries, onCompleted)
+        val imageOnlyEntries = remoteEntries
+            .filter { !it.isDirectory && NyaaTorrentTreeBuilder.isSupportedImage(it.name.substringAfterLast('/')) }
+            .sortedWith(compareBy(NyaaTorrentTreeBuilder.NATURAL_COMPARATOR) { it.name })
+        if (imageOnlyEntries.isNotEmpty() && imageOnlyEntries.size == remoteEntries.count { !it.isDirectory }) {
+            launchSequentialZipImageStreamJob(entry, parentFileIndex, imageOnlyEntries, onCompleted)
+        } else {
+            launchZipSliceJob(entry, parentFileIndex, remoteEntries, onCompleted)
+        }
         return entry
+    }
+
+    /**
+     * Sequentially downloads & extracts a manga chapter/volume's pages inside a giant remote ZIP
+     * in exact reading order (Page 1, 2, 3, ...). The millisecond Page 1 finishes extracting
+     * (~1–2s), transitions to [NyaaDownloadState.STREAMING] so `MangaReaderActivity` opens
+     * immediately while the remaining pages stream and persist into `nyaa_cache/` in the background!
+     */
+    private fun launchSequentialZipImageStreamJob(
+        initial: NyaaCacheEntry,
+        parentFileIndex: Int,
+        sortedImageEntries: List<RemoteZipEntry>,
+        onCompleted: ((NyaaCacheEntry) -> Unit)?,
+    ) {
+        val job = scope.launch {
+            val id = initial.id
+            val hash = initial.infoHash
+            var realHash = hash
+            val pageCount = sortedImageEntries.size
+            val targetDir = File(cacheRoot, id).apply { mkdirs() }
+            val pageExts = Array(pageCount) { idx ->
+                NyaaTorrentTreeBuilder.extensionOf(sortedImageEntries[idx].name).ifBlank { "jpg" }
+            }
+            val waiters = Array(pageCount) { CompletableDeferred<File?>() }
+            val extractedMask = BooleanArray(pageCount)
+
+            // Resume-friendly: reuse any pages already extracted from an interrupted earlier run!
+            var readyCount = 0
+            for (i in 0 until pageCount) {
+                val existingFile = File(targetDir, String.format(Locale.US, "%05d.%s", i, pageExts[i]))
+                if (existingFile.exists() && existingFile.length() > 0L) {
+                    extractedMask[i] = true
+                    waiters[i].complete(existingFile)
+                    readyCount++
+                }
+            }
+
+            var pagePiecesList: List<Set<Int>> = emptyList()
+            val torrentManager = Injekt.get<TorrentServerManager>()
+
+            val stream = ActivePageStream(
+                entryId = id,
+                pageCount = pageCount,
+                cacheDir = targetDir,
+                pageExts = pageExts,
+                waiters = waiters,
+                onSeekPage = { seekIdx ->
+                    if (pagePiecesList.isNotEmpty() && seekIdx in pagePiecesList.indices) {
+                        val urgent = ArrayList<Int>(8)
+                        for (p in seekIdx until minOf(pageCount, seekIdx + 4)) {
+                            if (!extractedMask[p]) urgent.addAll(pagePiecesList[p])
+                        }
+                        if (urgent.isNotEmpty()) {
+                            torrentManager.boostPiecesImmediate(realHash, urgent)
+                        }
+                    }
+                },
+            )
+            activePageStreams[id] = stream
+
+            try {
+                TorrentServerService.start()
+                upsertEntry(
+                    initial.copy(
+                        state = if (readyCount > 0) NyaaDownloadState.STREAMING else NyaaDownloadState.DOWNLOADING,
+                        readyPages = readyCount,
+                        expectedPages = pageCount,
+                        localPath = targetDir.absolutePath,
+                        errorMessage = null,
+                    ),
+                    persist = false,
+                )
+
+                val geom = torrentManager.getFileGeometry(
+                    url = initial.torrentUrl,
+                    infoHash = hash,
+                    fileIndex = parentFileIndex,
+                    title = initial.torrentTitle,
+                    fallbackMagnet = initial.magnetUrl,
+                ) ?: throw IllegalStateException("Could not initialize torrent file geometry")
+
+                realHash = geom.infoHash
+                pagePiecesList = sortedImageEntries.map { entry ->
+                    TorrentZipInspector.computePiecesForEntries(geom, listOf(entry))
+                }
+
+                // Order pieces strictly by first page that needs them so Page 1..N arrive sequentially!
+                val orderedPieces = ArrayList<Int>()
+                val seenPieces = HashSet<Int>()
+                for (i in 0 until pageCount) {
+                    if (extractedMask[i]) continue
+                    for (p in pagePiecesList[i].sorted()) {
+                        if (seenPieces.add(p)) orderedPieces.add(p)
+                    }
+                }
+                val allNeededSet = orderedPieces.toSet()
+
+                if (allNeededSet.isNotEmpty()) {
+                    val mergedPieces = registerActivePieces(hash, id, allNeededSet)
+                    // Keep our page-order first in the merged piece sequence
+                    val mergedOrdered = orderedPieces + mergedPieces.filter { it !in seenPieces }.sorted()
+                    torrentManager.prioritizeSequentialPieces(realHash, parentFileIndex, mergedOrdered, initial.magnetUrl)
+                }
+
+                var lastDonePieces = -1
+                var stallStartMs = System.currentTimeMillis()
+                var lastEmitMs = 0L
+
+                while (isActive && readyCount < pageCount) {
+                    val prog = if (allNeededSet.isNotEmpty()) {
+                        torrentManager.getPiecesProgress(realHash, allNeededSet)
+                    } else null
+                    val completedPieces = if (allNeededSet.isNotEmpty()) {
+                        torrentManager.getCompletedPieces(realHash, allNeededSet)
+                    } else emptySet()
+
+                    // Find any pages whose pieces are now 100% downloaded
+                    val newlyReadyIndices = mutableListOf<Int>()
+                    for (i in 0 until pageCount) {
+                        if (!extractedMask[i] && pagePiecesList[i].all { it in completedPieces }) {
+                            newlyReadyIndices.add(i)
+                        }
+                    }
+
+                    if (newlyReadyIndices.isNotEmpty()) {
+                        torrentManager.flushTorrentCache(realHash)
+                        // Brief settle only if sparse file doesn't yet exist
+                        if (!geom.localFile.exists()) delay(120L)
+                        for (idx in newlyReadyIndices) {
+                            val outFile = stream.expectedFile(idx)
+                            if (TorrentZipInspector.extractSingleEntryToFile(geom.localFile, sortedImageEntries[idx], outFile)) {
+                                extractedMask[idx] = true
+                                stream.completePage(idx, outFile)
+                                readyCount++
+                            }
+                        }
+                    }
+
+                    val now = System.currentTimeMillis()
+                    if (prog != null) {
+                        if (prog.donePieces > lastDonePieces || newlyReadyIndices.isNotEmpty()) {
+                            lastDonePieces = prog.donePieces
+                            stallStartMs = now
+                        }
+                        if (newlyReadyIndices.isNotEmpty() || (now - lastEmitMs >= 350L)) {
+                            lastEmitMs = now
+                            val currentState = if (extractedMask[0]) NyaaDownloadState.STREAMING else NyaaDownloadState.DOWNLOADING
+                            upsertEntry(
+                                (getEntry(id) ?: initial).copy(
+                                    state = currentState,
+                                    downloadedBytes = prog.downloadedApproxBytes,
+                                    totalBytes = prog.totalApproxBytes.coerceAtLeast(initial.totalBytes),
+                                    speedBytesPerSec = prog.downloadRateBytesPerSec,
+                                    peers = prog.numPeers,
+                                    seeds = prog.numSeeds,
+                                    localPath = targetDir.absolutePath,
+                                    readyPages = readyCount,
+                                    expectedPages = pageCount,
+                                ),
+                                persist = false,
+                            )
+                        }
+                        if (prog.donePieces == 0 && prog.numPeers == 0 && readyCount == 0 && (now - stallStartMs) > 90_000L) {
+                            throw IllegalStateException("No active seeders/peers found (timed out)")
+                        }
+                        // If all pieces finished downloading, do one final extraction pass after flush
+                        if (prog.allHave && readyCount < pageCount) {
+                            torrentManager.flushTorrentCache(realHash)
+                            delay(200L)
+                            for (idx in 0 until pageCount) {
+                                if (!extractedMask[idx]) {
+                                    val outFile = stream.expectedFile(idx)
+                                    if (TorrentZipInspector.extractSingleEntryToFile(geom.localFile, sortedImageEntries[idx], outFile)) {
+                                        extractedMask[idx] = true
+                                        stream.completePage(idx, outFile)
+                                        readyCount++
+                                    }
+                                }
+                            }
+                            break
+                        }
+                    } else if (allNeededSet.isEmpty()) {
+                        break
+                    } else if ((now - stallStartMs) > 45_000L) {
+                        throw IllegalStateException("Torrent session stopped unexpectedly")
+                    }
+                    delay(200L)
+                }
+
+                if (!isActive) throw CancellationException()
+
+                val subs = collectExtractedSubChapters(targetDir, initial.itemTitle)
+                if (subs.isEmpty()) {
+                    throw IllegalStateException("No readable manga images extracted")
+                }
+                val diskSize = computeDirSize(targetDir)
+                val cachedEntry = (getEntry(id) ?: initial).copy(
+                    state = NyaaDownloadState.CACHED,
+                    downloadedBytes = diskSize,
+                    totalBytes = diskSize,
+                    speedBytesPerSec = 0L,
+                    peers = 0,
+                    seeds = 0,
+                    localPath = targetDir.absolutePath,
+                    subChapters = subs,
+                    sizeBytes = diskSize,
+                    lastAccessedAtMs = System.currentTimeMillis(),
+                    errorMessage = null,
+                    readyPages = readyCount,
+                    expectedPages = pageCount,
+                )
+
+                releaseActivePieces(hash, id, parentFileIndex, realHash)
+                upsertEntry(cachedEntry, persist = true)
+                enforceStoragePolicy()
+                onCompleted?.invoke(cachedEntry)
+            } catch (_: CancellationException) {
+                releaseActivePieces(hash, id, parentFileIndex, realHash)
+            } catch (e: Exception) {
+                Logger.log("NyaaCacheManager sequential stream error ($id): ${e.message}")
+                releaseActivePieces(hash, id, parentFileIndex, realHash)
+                upsertEntry(
+                    (getEntry(id) ?: initial).copy(
+                        state = NyaaDownloadState.FAILED,
+                        speedBytesPerSec = 0L,
+                        peers = 0,
+                        seeds = 0,
+                        readyPages = readyCount,
+                        expectedPages = pageCount,
+                        errorMessage = e.message ?: "Streaming failed",
+                    ),
+                    persist = true,
+                )
+            } finally {
+                stream.failRemaining()
+                activePageStreams.remove(id)
+                activeJobs.remove(id)
+            }
+        }
+        activeJobs[initial.id] = job
     }
 
     private fun launchZipSliceJob(

@@ -695,6 +695,22 @@ abstract class BaseImageAdapter(
             link: FileUrl,
             mangaCache: MangaCache
         ): Bitmap? {
+            if (link.url.startsWith(ani.dantotsu.immersion.NyaaMediaLauncher.STREAM_PAGE_PREFIX)) {
+                val readyFile = ani.dantotsu.immersion.NyaaCacheManager.getInstance(this)
+                    .awaitStreamedPage(link.url)
+                    ?: return null
+                val glideBitmap = try {
+                    Glide.with(this)
+                        .asBitmap()
+                        .load(readyFile.absoluteFile)
+                        .diskCacheStrategy(DiskCacheStrategy.NONE)
+                        .submit()
+                        .get()
+                } catch (_: Exception) { null }
+                return glideBitmap ?: try {
+                    readyFile.inputStream().use { decodeWithLibvips(it) }
+                } catch (_: Exception) { null }
+            }
             val normalizedPath = if (link.url.startsWith("file://")) {
                 link.url.removePrefix("file://")
             } else {
