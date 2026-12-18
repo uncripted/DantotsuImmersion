@@ -72,6 +72,7 @@ import ani.dantotsu.immersion.AnkiDroidExporter
 import ani.dantotsu.immersion.CompactDictionaryPopup
 import ani.dantotsu.immersion.CompactPopupState
 import ani.dantotsu.immersion.DictionaryLookupSheet
+import ani.dantotsu.immersion.ImmersionOcrHelper
 import ani.dantotsu.immersion.JapaneseLookupEngine
 import ani.dantotsu.immersion.MangaImmersionOcrCache
 import ani.dantotsu.immersion.MangaOcrTapHit
@@ -1537,9 +1538,13 @@ class MangaReaderActivity : AppCompatActivity() {
                             },
                             onNotify = { msg -> snackString(msg, this@MangaReaderActivity) },
                             onSelectToken = { start, end ->
-                                val baseHit = lastMangaTapHit
+                                val baseSentence = if (popup.isFuriganaLookup) {
+                                    lastRefinedBubbleSentence ?: lastMangaTapHit?.bubble?.mainText ?: popup.sentence
+                                } else {
+                                    popup.sentence
+                                }
                                 activeMangaPopupState.value = popup.copy(
-                                    sentence = baseHit?.bubble?.mainText ?: popup.sentence,
+                                    sentence = baseSentence,
                                     startOffset = start,
                                     endOffset = end,
                                     isFuriganaLookup = false,
@@ -1562,7 +1567,13 @@ class MangaReaderActivity : AppCompatActivity() {
         }
     }
 
+    private val refinedBubbleCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private var lastRefinedBubbleSentence: String? = null
+    private var activeRefineJob: kotlinx.coroutines.Job? = null
+
     private fun dismissMangaPopup() {
+        activeRefineJob?.cancel()
+        activeRefineJob = null
         activeMangaPopupState.value = null
         binding.mangaReaderPopupOverlay.visibility = View.GONE
     }
@@ -1570,6 +1581,7 @@ class MangaReaderActivity : AppCompatActivity() {
     fun onImmersionOcrSettingsChanged() {
         dismissMangaPopup()
         immersionOcrCache.clear()
+        refinedBubbleCache.clear()
         // Immediately re-OCR all currently visible page views with the updated settings.
         if (!PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAutoOcr) ||
             !PrefManager.getVal<Boolean>(PrefName.ImmersionMangaSingleTapLookup)
@@ -1820,34 +1832,148 @@ class MangaReaderActivity : AppCompatActivity() {
             }.getOrNull()
         } else null
 
+        val engine = PrefManager.getVal<Int>(PrefName.ImmersionMangaOcrEngine)
+        val cacheKey = "$pageKey|${hit.bubble.boundingBox.toShortString()}|$filterFurigana|$engine"
+        val canRefine = !hit.isFuriganaHit &&
+            engine != ImmersionOcrHelper.ENGINE_MLKIT_FAST &&
+            pageBitmap != null && !pageBitmap.isRecycled
+        val cachedRefined = if (canRefine) refinedBubbleCache[cacheKey] else null
+
+        val initialSentence: String
+        val initialTokens: List<ani.dantotsu.immersion.SubtitleToken>
+        val initialStart: Int
+        val initialEnd: Int
+        if (!cachedRefined.isNullOrBlank() && cachedRefined != hit.sentence) {
+            val mapped = mapTapToRefinedSentence(cachedRefined, hit.sentence, hit.startOffset)
+            initialSentence = cachedRefined
+            initialTokens = mapped.first
+            initialStart = mapped.second
+            initialEnd = mapped.third
+        } else {
+            initialSentence = hit.sentence
+            initialTokens = hit.bubbleTokens
+            initialStart = hit.startOffset
+            initialEnd = hit.endOffset
+        }
+        lastRefinedBubbleSentence = initialSentence
+
         val popupStyle = PrefManager.getVal<Int>(PrefName.ImmersionPopupStyle)
         if (popupStyle == 0) {
             // Position compact Yomitan popup opposite the tapped speech bubble so the text stays visible.
             mangaPopupAtTop.value = event.rawY > viewH * 0.52f
-            activeMangaPopupState.value = CompactPopupState(
-                sentence = hit.sentence,
-                startOffset = hit.startOffset,
-                endOffset = hit.endOffset,
+            val shownState = CompactPopupState(
+                sentence = initialSentence,
+                startOffset = initialStart,
+                endOffset = initialEnd,
                 sourceTitle = title,
                 clipWindow = "p.${currentChapterPage}",
                 screenshotPath = screenshotPath,
                 resumeOnDismiss = false,
-                bubbleTokens = hit.bubbleTokens,
+                bubbleTokens = initialTokens,
                 furiganaReadings = hit.furiganaReadings,
                 isFuriganaLookup = hit.isFuriganaHit,
             )
+            activeMangaPopupState.value = shownState
             binding.mangaReaderPopupOverlay.visibility = View.VISIBLE
+
+            if (canRefine && cachedRefined == null && pageBitmap != null) {
+                activeRefineJob?.cancel()
+                activeRefineJob = scope.launch(Dispatchers.IO) {
+                    val refined = ImmersionOcrHelper.refineMangaBubble(
+                        context = this@MangaReaderActivity,
+                        pageBitmap = pageBitmap,
+                        bubble = hit.bubble,
+                        filterFurigana = filterFurigana,
+                        engine = engine,
+                    )
+                    if (refined.isNotBlank()) {
+                        refinedBubbleCache[cacheKey] = refined
+                        if (refined != hit.sentence) {
+                            val (newTokens, newStart, newEnd) = mapTapToRefinedSentence(
+                                refined,
+                                hit.sentence,
+                                hit.startOffset,
+                            )
+                            withContext(Dispatchers.Main) {
+                                // Only update in-place if the user is still viewing this exact tap's popup.
+                                if (activeMangaPopupState.value === shownState) {
+                                    lastRefinedBubbleSentence = refined
+                                    activeMangaPopupState.value = shownState.copy(
+                                        sentence = refined,
+                                        startOffset = newStart,
+                                        endOffset = newEnd,
+                                        bubbleTokens = newTokens,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         } else {
-            DictionaryLookupSheet.newInstance(
-                sentence = hit.sentence,
-                startOffset = hit.startOffset,
-                endOffset = hit.endOffset,
-                sourceTitle = title,
-                clipWindow = "p.${currentChapterPage}",
-                screenshotPath = screenshotPath,
-            ).show(supportFragmentManager, "DictionaryLookupSheet")
+            if (canRefine && cachedRefined == null && pageBitmap != null) {
+                activeRefineJob?.cancel()
+                activeRefineJob = scope.launch(Dispatchers.IO) {
+                    val refined = ImmersionOcrHelper.refineMangaBubble(
+                        context = this@MangaReaderActivity,
+                        pageBitmap = pageBitmap,
+                        bubble = hit.bubble,
+                        filterFurigana = filterFurigana,
+                        engine = engine,
+                    )
+                    val finalSentence = refined.ifBlank { hit.sentence }
+                    refinedBubbleCache[cacheKey] = finalSentence
+                    val (_, newStart, newEnd) = mapTapToRefinedSentence(finalSentence, hit.sentence, hit.startOffset)
+                    withContext(Dispatchers.Main) {
+                        if (!isFinishing && !isDestroyed) {
+                            DictionaryLookupSheet.newInstance(
+                                sentence = finalSentence,
+                                startOffset = newStart,
+                                endOffset = newEnd,
+                                sourceTitle = title,
+                                clipWindow = "p.${currentChapterPage}",
+                                screenshotPath = screenshotPath,
+                            ).show(supportFragmentManager, "DictionaryLookupSheet")
+                        }
+                    }
+                }
+            } else {
+                DictionaryLookupSheet.newInstance(
+                    sentence = initialSentence,
+                    startOffset = initialStart,
+                    endOffset = initialEnd,
+                    sourceTitle = title,
+                    clipWindow = "p.${currentChapterPage}",
+                    screenshotPath = screenshotPath,
+                ).show(supportFragmentManager, "DictionaryLookupSheet")
+            }
         }
         return true
+    }
+
+    /**
+     * Re-tokenizes a refined speech-bubble string and maps the originally tapped character offset
+     * proportionally onto the matching word token in the refined text.
+     */
+    private fun mapTapToRefinedSentence(
+        refined: String,
+        original: String,
+        originalStartOffset: Int,
+    ): Triple<List<ani.dantotsu.immersion.SubtitleToken>, Int, Int> {
+        val tokens = JapaneseLookupEngine.tokenize(this, refined)
+        val ratio = if (original.isNotEmpty()) {
+            (originalStartOffset.toFloat() / original.length.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val approxIdx = (ratio * refined.length).toInt().coerceIn(0, (refined.length - 1).coerceAtLeast(0))
+        val matched = tokens.firstOrNull { approxIdx in it.start until it.end && it.isWord }
+            ?: tokens.firstOrNull { approxIdx in it.start until it.end }
+            ?: tokens.filter { it.isWord }.minByOrNull { kotlin.math.abs(it.start - approxIdx) }
+            ?: tokens.firstOrNull()
+        val start = matched?.start ?: approxIdx
+        val end = matched?.end ?: (approxIdx + 1).coerceAtMost(refined.length)
+        return Triple(tokens, start, end)
     }
 
     fun handleController(shouldShow: Boolean? = null, event: MotionEvent? = null) {

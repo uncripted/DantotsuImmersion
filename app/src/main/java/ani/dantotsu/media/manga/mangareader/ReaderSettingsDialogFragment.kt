@@ -256,6 +256,12 @@ class ReaderSettingsDialogFragment : ComposeBottomSheetFragment() {
         var furiganaFilter by remember {
             mutableStateOf(PrefManager.getVal<Boolean>(PrefName.ImmersionMangaFuriganaFilter))
         }
+        var geminiVisionOcr by remember {
+            mutableStateOf(
+                PrefManager.getVal<Int>(PrefName.ImmersionMangaOcrEngine) >=
+                    ani.dantotsu.immersion.ImmersionOcrHelper.ENGINE_GEMINI_FLASH
+            )
+        }
         SwitchLine(stringResource(R.string.reader_onclick_ocr), R.drawable.ic_round_translate_24, onClickOcr) {
             onClickOcr = it
             PrefManager.setVal(PrefName.ImmersionMangaSingleTapLookup, it)
@@ -266,6 +272,22 @@ class ReaderSettingsDialogFragment : ComposeBottomSheetFragment() {
             SwitchLine(stringResource(R.string.reader_furigana_filter), R.drawable.ic_round_subtitles_24, furiganaFilter) {
                 furiganaFilter = it
                 PrefManager.setVal(PrefName.ImmersionMangaFuriganaFilter, it)
+                activity.onImmersionOcrSettingsChanged()
+            }
+            SwitchLine(stringResource(R.string.reader_gemini_vision_ocr), R.drawable.ic_round_auto_awesome_24, geminiVisionOcr) {
+                geminiVisionOcr = it
+                val nextEngine = if (it) {
+                    ani.dantotsu.immersion.ImmersionOcrHelper.ENGINE_GEMINI_FLASH
+                } else {
+                    ani.dantotsu.immersion.ImmersionOcrHelper.ENGINE_ENHANCED_CROP
+                }
+                PrefManager.setVal(PrefName.ImmersionMangaOcrEngine, nextEngine)
+                if (it && !ani.dantotsu.immersion.GeminiTranslator.hasApiKey()) {
+                    ani.dantotsu.snackString(
+                        "Add a Gemini API key in Immersion Settings (falling back to Enhanced Crop offline)",
+                        activity,
+                    )
+                }
                 activity.onImmersionOcrSettingsChanged()
             }
         }

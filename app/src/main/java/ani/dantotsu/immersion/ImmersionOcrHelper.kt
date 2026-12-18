@@ -1,12 +1,22 @@
 package ani.dantotsu.immersion
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.graphics.Rect
+import ani.dantotsu.settings.saving.PrefManager
+import ani.dantotsu.settings.saving.PrefName
+import ani.dantotsu.util.Logger
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.max
@@ -75,11 +85,12 @@ object ImmersionOcrHelper {
     suspend fun recognizeMangaPage(
         bitmap: Bitmap,
         filterFurigana: Boolean = true,
+        forceVertical: Boolean? = null,
     ): List<MangaOcrBubble> = suspendCancellableCoroutine { cont ->
         val image = InputImage.fromBitmap(bitmap, 0)
         recognizer.process(image)
             .addOnSuccessListener { visionText ->
-                val bubbles = buildLayoutAwareBubbles(visionText, filterFurigana)
+                val bubbles = buildLayoutAwareBubbles(visionText, filterFurigana, forceVertical)
                 if (cont.isActive) cont.resume(bubbles)
             }
             .addOnFailureListener {
@@ -87,16 +98,274 @@ object ImmersionOcrHelper {
             }
     }
 
-    /** Crops the bottom 30% of a video frame (typical subtitle band) and runs Japanese OCR. */
-    suspend fun recognizeSubtitleBand(frame: Bitmap): String {
-        val top = (frame.height * 0.68f).toInt().coerceIn(0, (frame.height - 1).coerceAtLeast(0))
+    const val ENGINE_MLKIT_FAST = 0
+    const val ENGINE_ENHANCED_CROP = 1
+    const val ENGINE_GEMINI_FLASH = 2
+    const val ENGINE_GEMINI_FLASH_LITE = 3
+
+    /**
+     * Refines a tapped manga speech bubble using the user's selected [PrefName.ImmersionMangaOcrEngine]:
+     * - [ENGINE_MLKIT_FAST]: returns [bubble.mainText] immediately.
+     * - [ENGINE_ENHANCED_CROP]: crops the bubble, upscales 2.5x with grayscale contrast cleanup,
+     *   re-runs ML Kit on the clean zoomed crop, and applies offline furigana+dictionary kanji typo correction.
+     * - [ENGINE_GEMINI_FLASH] / [ENGINE_GEMINI_FLASH_LITE]: sends ONLY the tiny cropped bubble
+     *   to Gemini Vision for near-100% accuracy, falling back to [ENGINE_ENHANCED_CROP] if offline/unconfigured.
+     */
+    suspend fun refineMangaBubble(
+        context: Context,
+        pageBitmap: Bitmap,
+        bubble: MangaOcrBubble,
+        filterFurigana: Boolean = true,
+        engine: Int = PrefManager.getVal(PrefName.ImmersionMangaOcrEngine),
+    ): String = withContext(Dispatchers.IO) {
+        if (engine == ENGINE_MLKIT_FAST || pageBitmap.isRecycled) {
+            return@withContext bubble.mainText
+        }
+
+        val padX = (bubble.boundingBox.width() * 0.14f).toInt().coerceIn(14, 48)
+        val padY = (bubble.boundingBox.height() * 0.14f).toInt().coerceIn(14, 48)
+        val left = (bubble.boundingBox.left - padX).coerceIn(0, (pageBitmap.width - 1).coerceAtLeast(0))
+        val top = (bubble.boundingBox.top - padY).coerceIn(0, (pageBitmap.height - 1).coerceAtLeast(0))
+        val right = (bubble.boundingBox.right + padX).coerceIn(left + 1, pageBitmap.width)
+        val bottom = (bubble.boundingBox.bottom + padY).coerceIn(top + 1, pageBitmap.height)
+
+        val rawCrop = runCatching {
+            Bitmap.createBitmap(pageBitmap, left, top, (right - left).coerceAtLeast(1), (bottom - top).coerceAtLeast(1))
+        }.getOrNull() ?: return@withContext bubble.mainText
+
+        try {
+            // Option 2: Gemini Vision on the tiny cropped speech bubble
+            if (engine == ENGINE_GEMINI_FLASH || engine == ENGINE_GEMINI_FLASH_LITE) {
+                if (GeminiTranslator.hasApiKey()) {
+                    val model = if (engine == ENGINE_GEMINI_FLASH_LITE) {
+                        GeminiTranslator.MODEL_FLASH_LITE
+                    } else {
+                        GeminiTranslator.MODEL_FLASH
+                    }
+                    val geminiText = GeminiTranslator.ocrImage(rawCrop, isMangaBubble = true, model = model)
+                    if (!geminiText.isNullOrBlank()) {
+                        Logger.log("MangaOCR: Gemini ($model) refined '${bubble.mainText}' -> '$geminiText'")
+                        return@withContext geminiText
+                    }
+                }
+            }
+
+            // Option 1: Gentle 2x upscale + mild contrast cleanup + ML Kit (preserving bubble orientation) + furigana kanji fix
+            val enhanced = buildEnhancedOcrCrop(rawCrop, minShortSide = 360, maxLongSide = 1200, contrast = 1.10f, grayscale = false)
+            try {
+                val cropBubbles = recognizeMangaPage(enhanced, filterFurigana, forceVertical = bubble.isVertical)
+                val cropText = cropBubbles
+                    .sortedByDescending { it.mainText.length }
+                    .joinToString("") { it.mainText }
+                    .trim()
+                val combinedFurigana = (bubble.furigana.map { it.reading } +
+                    cropBubbles.flatMap { b -> b.furigana.map { it.reading } }).distinct()
+
+                val origFixed = correctKanjiWithFurigana(context, bubble.mainText, combinedFurigana)
+                val cropFixed = if (cropText.isNotBlank()) {
+                    correctKanjiWithFurigana(context, cropText, combinedFurigana)
+                } else ""
+
+                // Only replace the original reading if the crop reading is substantially cleaner
+                // (higher multi-character dictionary word score, no stray OCR garbage, similar length).
+                val origScore = scoreJapaneseReadability(context, origFixed)
+                val cropScore = if (cropFixed.isNotBlank()) scoreJapaneseReadability(context, cropFixed) else Int.MIN_VALUE
+                val best = if (cropFixed.isNotBlank() &&
+                    cropFixed.length in (origFixed.length * 0.85f).toInt()..(origFixed.length * 1.15f + 1).toInt() &&
+                    cropScore >= origScore + 12
+                ) {
+                    cropFixed
+                } else {
+                    origFixed
+                }
+
+                if (best != bubble.mainText) {
+                    Logger.log("MangaOCR: Enhanced crop refined '${bubble.mainText}' -> '$best' (rubies=$combinedFurigana, origScore=$origScore, cropScore=$cropScore)")
+                }
+                best
+            } finally {
+                if (enhanced !== rawCrop) enhanced.recycle()
+            }
+        } finally {
+            if (rawCrop !== pageBitmap) rawCrop.recycle()
+        }
+    }
+
+    /**
+     * Crops the bottom 32% of a video frame (typical subtitle band) and runs Japanese OCR using
+     * the user's selected [PrefName.ImmersionSubtitleOcrEngine] (Standard ML Kit, Enhanced Crop,
+     * Gemini 2.5 Flash Vision, or Gemini 2.5 Flash-Lite Vision with automatic local fallback).
+     */
+    suspend fun recognizeSubtitleBand(
+        frame: Bitmap,
+        engine: Int = PrefManager.getVal(PrefName.ImmersionSubtitleOcrEngine),
+    ): String = withContext(Dispatchers.IO) {
+        val top = (frame.height * 0.66f).toInt().coerceIn(0, (frame.height - 1).coerceAtLeast(0))
         val height = (frame.height - top).coerceAtLeast(1)
         val cropped = Bitmap.createBitmap(frame, 0, top, frame.width, height)
-        return try {
-            recognizeBlocks(cropped).joinToString(" ") { it.text }.trim()
+        try {
+            if (engine == ENGINE_GEMINI_FLASH || engine == ENGINE_GEMINI_FLASH_LITE) {
+                if (GeminiTranslator.hasApiKey()) {
+                    val model = if (engine == ENGINE_GEMINI_FLASH_LITE) {
+                        GeminiTranslator.MODEL_FLASH_LITE
+                    } else {
+                        GeminiTranslator.MODEL_FLASH
+                    }
+                    val geminiText = GeminiTranslator.ocrImage(cropped, isMangaBubble = false, model = model)
+                    if (!geminiText.isNullOrBlank()) {
+                        Logger.log("SubtitleOCR: Gemini ($model) -> '$geminiText'")
+                        return@withContext geminiText
+                    }
+                }
+            }
+
+            if (engine == ENGINE_MLKIT_FAST) {
+                return@withContext recognizeBlocks(cropped).joinToString(" ") { it.text }.trim()
+            }
+
+            // Enhanced subtitle band crop: 2x upscale + mild contrast boost for crisp anime sub strokes
+            val enhanced = buildEnhancedOcrCrop(cropped, minShortSide = 360, maxLongSide = 1920, contrast = 1.25f, grayscale = false)
+            try {
+                recognizeBlocks(enhanced).joinToString(" ") { it.text }.trim()
+            } finally {
+                if (enhanced !== cropped) enhanced.recycle()
+            }
         } finally {
-            if (cropped != frame) cropped.recycle()
+            if (cropped !== frame) cropped.recycle()
         }
+    }
+
+    /**
+     * Upscales small crops and applies contrast (+ optional grayscale) so dense Japanese kanji
+     * strokes stand out cleanly from manga screentones or low-res video frames.
+     */
+    private fun buildEnhancedOcrCrop(
+        src: Bitmap,
+        minShortSide: Int,
+        maxLongSide: Int,
+        contrast: Float,
+        grayscale: Boolean,
+    ): Bitmap {
+        val shortSide = min(src.width, src.height).coerceAtLeast(1)
+        val longSide = max(src.width, src.height).coerceAtLeast(1)
+        val desiredScale = (minShortSide.toFloat() / shortSide.toFloat()).coerceIn(1f, 3.0f)
+        val maxScale = (maxLongSide.toFloat() / longSide.toFloat()).coerceAtLeast(1f)
+        val scale = min(desiredScale, maxScale)
+
+        val outW = (src.width * scale).toInt().coerceAtLeast(1)
+        val outH = (src.height * scale).toInt().coerceAtLeast(1)
+
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val cm = ColorMatrix()
+        if (grayscale) {
+            cm.setSaturation(0f)
+        }
+        val translate = (-0.5f * contrast + 0.5f) * 255f
+        val contrastMatrix = ColorMatrix(
+            floatArrayOf(
+                contrast, 0f, 0f, 0f, translate,
+                0f, contrast, 0f, 0f, translate,
+                0f, 0f, contrast, 0f, translate,
+                0f, 0f, 0f, 1f, 0f,
+            )
+        )
+        cm.postConcat(contrastMatrix)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(cm)
+        }
+        canvas.drawBitmap(src, null, Rect(0, 0, outW, outH), paint)
+        return out
+    }
+
+    /**
+     * Offline furigana- & dictionary-guided kanji typo fixer:
+     * When ML Kit misreads a kanji inside a compound (e.g. `悪滝` instead of `悪魔`) while the
+     * bubble has a matching furigana reading (`あくま`), looks up `あくま` in the user's offline
+     * Yomitan dictionary and replaces the invalid kanji compound with the valid dictionary word
+     * when they share the same length and differ by only 1 character.
+     */
+    private fun correctKanjiWithFurigana(
+        context: Context,
+        text: String,
+        furiganaReadings: List<String>,
+    ): String {
+        if (text.isBlank() || furiganaReadings.isEmpty()) return text
+        val store = runCatching { YomitanDictionaryStore.getInstance(context) }.getOrNull() ?: return text
+        if (!store.hasEnabledDictionaries()) return text
+
+        var result = text
+        val kanjiRunRegex = Regex("""[\u4E00-\u9FFF々ヶ]{2,4}""")
+        val runs = kanjiRunRegex.findAll(result).map { it.value }.distinct().toList()
+        if (runs.isEmpty()) return result
+
+        for (run in runs) {
+            // Skip valid dictionary words
+            if (store.lookupExact(listOf(run), limit = 1).isNotEmpty()) continue
+
+            // Search furigana readings for a same-length kanji word at edit distance 1
+            var bestReplacement: String? = null
+            for (reading in furiganaReadings) {
+                if (reading.length < 2) continue
+                val candidates = store.lookupExact(listOf(reading), limit = 15)
+                val match = candidates.firstOrNull { entry ->
+                    val term = entry.term
+                    term.length == run.length &&
+                        term.all { ch -> ch in '\u4E00'..'\u9FFF' || ch == '々' || ch == 'ヶ' } &&
+                        hammingDistance(term, run) == 1
+                }
+                if (match != null) {
+                    bestReplacement = match.term
+                    break
+                }
+            }
+            if (bestReplacement != null) {
+                result = result.replace(run, bestReplacement)
+            }
+        }
+        return result
+    }
+
+    /**
+     * Scores a Japanese OCR candidate by how many of its characters form real dictionary words
+     * (penalizing garbled non-dictionary kanji compounds), so enhanced-crop re-OCR never downgrades
+     * a clean full-page recognition.
+     */
+    private fun scoreJapaneseReadability(context: Context, text: String): Int {
+        if (text.isBlank()) return Int.MIN_VALUE / 2
+        val store = runCatching { YomitanDictionaryStore.getInstance(context) }.getOrNull()
+        val tokens = JapaneseLookupEngine.tokenize(context, text)
+        var score = 0
+        for (tok in tokens) {
+            if (!tok.isWord) {
+                // Penalize stray ASCII / OCR noise punctuation like ':', ';', '.', ','
+                if (tok.text.any { it in ":;.,|/\\@#\$%^&*" }) score -= 12
+                continue
+            }
+            val len = tok.text.length
+            val hasKanji = tok.text.any { it in '\u4E00'..'\u9FFF' }
+            if (store != null && store.hasEnabledDictionaries()) {
+                val found = store.lookupExact(listOf(tok.text), limit = 1).isNotEmpty()
+                score += when {
+                    found && len >= 2 -> len * len * 6
+                    found -> 2
+                    hasKanji && len >= 2 -> -10
+                    else -> -2
+                }
+            } else {
+                score += if (len >= 2) len * len * 3 else 1
+            }
+        }
+        return score
+    }
+
+    private fun hammingDistance(a: String, b: String): Int {
+        if (a.length != b.length) return Int.MAX_VALUE
+        var diff = 0
+        for (i in a.indices) {
+            if (a[i] != b[i]) diff++
+        }
+        return diff
     }
 
     private data class RawGlyph(
@@ -113,6 +382,7 @@ object ImmersionOcrHelper {
     private fun buildLayoutAwareBubbles(
         visionText: Text,
         filterFurigana: Boolean,
+        forceVertical: Boolean? = null,
     ): List<MangaOcrBubble> {
         val rawLines = mutableListOf<RawLine>()
         for (block in visionText.textBlocks) {
@@ -129,7 +399,7 @@ object ImmersionOcrHelper {
 
         val clusters = clusterLinesIntoBubbles(rawLines)
         return clusters.mapNotNull { cluster ->
-            assembleBubble(cluster, filterFurigana)
+            assembleBubble(cluster, filterFurigana, forceVertical)
         }
     }
 
@@ -257,10 +527,11 @@ object ImmersionOcrHelper {
     private fun assembleBubble(
         cluster: List<RawLine>,
         filterFurigana: Boolean,
+        forceVertical: Boolean? = null,
     ): MangaOcrBubble? {
         if (cluster.isEmpty()) return null
 
-        val isVertical = detectVerticalLayout(cluster)
+        val isVertical = forceVertical ?: detectVerticalLayout(cluster)
 
         // Separate furigana ruby lines from main text lines when enabled.
         val mainLines: List<RawLine>
