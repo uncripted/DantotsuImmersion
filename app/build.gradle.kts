@@ -12,7 +12,7 @@ if (gradle.startParameter.taskNames.any { it.contains("google", true) }) {
 }
 
 val baseVersion = "3.2.2"
-val immersionRelease = 6
+val immersionRelease = 7
 
 fun computeGitCommitHash(): String {
     val envHash = System.getenv("COMMIT_HASH")
