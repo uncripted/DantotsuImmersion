@@ -1793,7 +1793,7 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="immersion_anki_model">Anki note type</string>
     <string name="immersion_anki_model_desc">Note model used when creating flashcards</string>
     <string name="immersion_gemini_api_key">Gemini API key</string>
-    <string name="immersion_gemini_api_key_desc">Used to translate mined sentences automatically</string>
+    <string name="immersion_gemini_api_key_desc">Used for Gemini Vision OCR and to translate mined sentences automatically</string>
     <string name="immersion_gemini_translate">Translate sentences with Gemini</string>
     <string name="immersion_gemini_translate_desc">Attach a natural sentence translation when mining a card</string>
     <string name="immersion_annotations">Known-word subtitle annotations</string>
