@@ -221,6 +221,10 @@ class AutoMineController(
                 clipWindow = clipWindow,
                 screenshotPath = screenshotPath,
                 frequencyDisplay = match.frequency?.let { "${it.dictionaryTitle} #${it.display}" },
+                matchedSurface = match.matchedSurface.ifBlank { tok.text },
+                dictionaryTitle = match.dictionaryTitle,
+                tags = match.tags,
+                frequencyRank = match.frequency?.rank,
             )
             AnkiDroidExporter.export(context, card, allowInteractiveFallback = false)
             if (tok.text != match.term) {

@@ -23,6 +23,15 @@ data class MinedCard(
     val clipWindow: String? = null,
     val screenshotPath: String? = null,
     val frequencyDisplay: String? = null,
+    val matchedSurface: String? = null,
+    val dictionaryTitle: String? = null,
+    val tags: String? = null,
+    val frequencyRank: Int? = null,
+    val pitchPositions: String? = null,
+    val pitchCategories: String? = null,
+    val selectionText: String? = null,
+    val audioFileName: String? = null,
+    val sentenceAudioFileName: String? = null,
 )
 
 enum class AnkiExportOutcome {

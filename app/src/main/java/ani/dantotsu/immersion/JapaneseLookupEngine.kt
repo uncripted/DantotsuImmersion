@@ -29,6 +29,8 @@ data class LookupMatch(
     val dictionaryTitle: String,
     val fromOnlineFallback: Boolean = false,
     val frequency: FrequencyInfo? = null,
+    val glossaryHtml: List<String> = emptyList(),
+    val stylesCss: String = "",
 )
 
 /**
@@ -342,6 +344,8 @@ object JapaneseLookupEngine {
                                 glossaries = hit.glossaries,
                                 dictionaryTitle = hit.dictionaryTitle,
                                 frequency = freq,
+                                glossaryHtml = hit.glossaryHtml,
+                                stylesCss = hit.stylesCss,
                             )
                         )
                     }
