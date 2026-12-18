@@ -4,6 +4,7 @@ import android.text.InputType
 import android.widget.EditText
 import android.widget.FrameLayout
 import ani.dantotsu.R
+import ani.dantotsu.immersion.DictionaryManagerSheet
 import ani.dantotsu.settings.rows.Section
 import ani.dantotsu.settings.rows.SettingsHost
 import ani.dantotsu.settings.rows.SettingsScreen
@@ -63,7 +64,7 @@ object ImmersionScreen : SettingsScreen(
                 icon = R.drawable.ic_round_library_books_24,
                 opensScreen = true,
                 onClick = { host, _ ->
-                    snackString(host.activity.getString(R.string.immersion_dictionaries_coming_soon), host.activity)
+                    DictionaryManagerSheet().show(host.activity.supportFragmentManager, "DictionaryManagerSheet")
                 },
             ),
         )),

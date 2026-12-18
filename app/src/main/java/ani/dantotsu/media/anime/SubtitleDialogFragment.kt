@@ -18,6 +18,8 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import ani.dantotsu.ui.components.ComposeBottomSheetFragment
 import ani.dantotsu.R
+import ani.dantotsu.connections.subtitles.JimakuSub
+import ani.dantotsu.connections.subtitles.JimakuSubtitles
 import ani.dantotsu.connections.subtitles.OpenSubRestItem
 import ani.dantotsu.connections.subtitles.OpenSubtitlesRestApi
 import ani.dantotsu.connections.subtitles.StremioSub
@@ -487,10 +489,16 @@ class SubtitleDialogFragment : ComposeBottomSheetFragment() {
                 )
                 currentSeasonEpisode = seasonEpisode
 
-                val onlineSubs = if (imdbId != null) {
-                    fetchAllOnlineSubtitles(imdbId, targetEpisodeNum, seasonEpisode, queryText, media)
-                } else {
-                    emptyList()
+                val onlineSubs = mutableListOf<Any>()
+                if (JimakuSubtitles.getApiKey().isNotBlank()) {
+                    try {
+                        onlineSubs.addAll(JimakuSubtitles.searchSubtitles(media, targetEpisodeNum, queryText))
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                }
+                if (imdbId != null) {
+                    onlineSubs.addAll(fetchAllOnlineSubtitles(imdbId, targetEpisodeNum, seasonEpisode, queryText, media))
                 }
 
                 withContext(Dispatchers.Main) {
@@ -513,7 +521,9 @@ class SubtitleDialogFragment : ComposeBottomSheetFragment() {
         var filtered = currentOnlineResults
 
         // Provider Filter
-        if (selectedProviderFilter == "Wyzie") {
+        if (selectedProviderFilter == "Jimaku") {
+            filtered = filtered.filterIsInstance<JimakuSub>()
+        } else if (selectedProviderFilter == "Wyzie") {
             filtered = filtered.filterIsInstance<WyzieSub>()
         } else if (selectedProviderFilter == "OpenSubtitles" || selectedProviderFilter == "Stremio") {
             filtered = filtered.filter { it is StremioSub || it is OpenSubRestItem }
@@ -525,6 +535,8 @@ class SubtitleDialogFragment : ComposeBottomSheetFragment() {
         if (selectedLanguageFilter != "All") {
             filtered = filtered.filter { item ->
                 when (item) {
+                    is JimakuSub -> matchesLanguage("ja", selectedLanguageFilter) ||
+                            selectedLanguageFilter.equals("Japanese", ignoreCase = true)
                     is WyzieSub -> matchesLanguage(item.language, selectedLanguageFilter) ||
                             matchesLanguage(item.displayLabel, selectedLanguageFilter)
                     is StremioSub -> matchesLanguage(item.lang, selectedLanguageFilter)
@@ -540,6 +552,8 @@ class SubtitleDialogFragment : ComposeBottomSheetFragment() {
         if (queryText.isNotEmpty() && !queryText.startsWith(model.getMedia().value?.userPreferredName ?: "", ignoreCase = true)) {
             filtered = filtered.filter { item ->
                 when (item) {
+                    is JimakuSub -> item.name.contains(queryText, ignoreCase = true) ||
+                            item.entryName.contains(queryText, ignoreCase = true)
                     is WyzieSub -> item.displayLabel.contains(queryText, ignoreCase = true) ||
                             item.language.contains(queryText, ignoreCase = true) ||
                             item.format.contains(queryText, ignoreCase = true)
@@ -1058,6 +1072,29 @@ class SubtitleDialogFragment : ComposeBottomSheetFragment() {
             }
         }
 
+        @SuppressLint("SetTextI18n")
+        private fun bindJimakuSub(item: JimakuSub, card: CardDraft, ctx: SubtitleBindContext) {
+            card.icon = R.drawable.ic_round_translate_24
+            card.title = item.name
+            card.details = "Jimaku • Japanese • ${item.entryName}"
+            card.badge = item.format
+
+            val isSelected = ctx.effectiveOnlineId != null && ctx.effectiveOnlineId == item.url
+            if (isSelected) {
+                card.selected = true
+            }
+
+            card.onClick = {
+                val mpvActivity = requireActivity() as? MpvPlayerActivity
+                if (mpvActivity != null) {
+                    episode.selectedSubtitle = -1
+                    mpvActivity.applyJimakuSubtitle(item)
+                }
+                updateActiveSubtitleBadge()
+                dismiss()
+            }
+        }
+
         fun build(item: Any, ctx: SubtitleBindContext): SubtitleCard {
             val card = CardDraft()
             when (item) {
@@ -1070,6 +1107,7 @@ class SubtitleDialogFragment : ComposeBottomSheetFragment() {
                 }
                 is OtherServerSubtitle -> bindOtherServer(item, card, ctx)
                 is EmbeddedSubtitleTrack -> bindEmbeddedTrack(item, card, ctx)
+                is JimakuSub -> bindJimakuSub(item, card, ctx)
                 is WyzieSub -> bindWyzieSub(item, card, ctx)
                 is SubSourceSub -> bindSubSourceSub(item, card, ctx)
                 is OpenSubRestItem -> bindOpenSubRest(item, card, ctx)

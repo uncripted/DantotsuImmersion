@@ -1810,4 +1810,14 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="immersion_save">Save</string>
     <string name="immersion_cancel">Cancel</string>
     <string name="immersion_saved">Saved</string>
+    <string name="immersion_lookup_title">Dictionary Lookup</string>
+    <string name="immersion_lookup_no_results">No dictionary matches found</string>
+    <string name="immersion_lookup_no_subtitle">No active subtitle to look up</string>
+    <string name="immersion_copy">Copy</string>
+    <string name="immersion_copied">Copied</string>
+    <string name="immersion_dictionaries_short">Dictionaries</string>
+    <string name="immersion_dict_import">Import ZIP</string>
+    <string name="immersion_dict_importing">Importing dictionary…</string>
+    <string name="immersion_dict_empty">No offline Yomitan dictionaries imported yet. Online Jisho fallback is active until you import a ZIP dictionary.</string>
+    <string name="immersion_dict_delete">Delete dictionary</string>
 </resources>

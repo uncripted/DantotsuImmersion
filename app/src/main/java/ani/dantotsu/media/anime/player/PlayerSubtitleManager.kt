@@ -9,6 +9,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.res.ResourcesCompat
 import androidx.lifecycle.lifecycleScope
 import ani.dantotsu.R
+import ani.dantotsu.connections.subtitles.JimakuSub
+import ani.dantotsu.connections.subtitles.JimakuSubtitles
 import ani.dantotsu.connections.subtitles.OpenSubRestItem
 import ani.dantotsu.connections.subtitles.OpenSubtitlesRestApi
 import ani.dantotsu.connections.subtitles.StremioSub
@@ -647,6 +649,45 @@ class PlayerSubtitleManager(
                 withContext(Dispatchers.Main) {
                     snackString("Failed to get OpenSubtitles download link", activity)
                 }
+            }
+        }
+    }
+
+    fun applyJimakuSubtitle(sub: JimakuSub) {
+        activity.lifecycleScope.launch(Dispatchers.IO) {
+            val content = JimakuSubtitles.downloadSubtitleContent(sub)
+            if (content != null) {
+                val detectedFormat = detectSubtitleFormat(content, sub.name)
+                val mimeType = formatToMime(detectedFormat)
+                val ext = formatToExtension(detectedFormat)
+                val cacheFile = File(activity.cacheDir, "jimaku_sub_${sub.url.hashCode()}.$ext")
+                cacheFile.writeText(content)
+                withContext(Dispatchers.Main) {
+                    applySubtitleFromFile(cacheFile, "ja", mimeType, sub.name, sub.url, "Jimaku")
+                }
+            } else {
+                withContext(Dispatchers.Main) {
+                    snackString("Failed to download Jimaku subtitle", activity)
+                }
+            }
+        }
+    }
+
+    fun autoFetchJimakuSubtitle(media: Media, episodeNumber: String) {
+        if (!JimakuSubtitles.isConfigured()) return
+        val epNum = Regex("""\d+""").find(episodeNumber)?.value?.toIntOrNull()
+        activity.lifecycleScope.launch(Dispatchers.IO) {
+            val subs = JimakuSubtitles.searchSubtitles(media, epNum)
+            val best = subs.firstOrNull() ?: return@launch
+            val content = JimakuSubtitles.downloadSubtitleContent(best) ?: return@launch
+            val detectedFormat = detectSubtitleFormat(content, best.name)
+            val mimeType = formatToMime(detectedFormat)
+            val ext = formatToExtension(detectedFormat)
+            val cacheFile = File(activity.cacheDir, "jimaku_sub_${best.url.hashCode()}.$ext")
+            cacheFile.writeText(content)
+            withContext(Dispatchers.Main) {
+                applySubtitleFromFile(cacheFile, "ja", mimeType, best.name, best.url, "Jimaku")
+                snackString("Jimaku: ${best.name}", activity)
             }
         }
     }

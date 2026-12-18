@@ -66,6 +66,9 @@ class MpvVideoView @JvmOverloads constructor(
     private val _currentSubtitleTrack = MutableStateFlow<SubtitleTrack?>(null)
     val currentSubtitleTrack: StateFlow<SubtitleTrack?> = _currentSubtitleTrack.asStateFlow()
 
+    private val _currentSubtitleText = MutableStateFlow("")
+    val currentSubtitleText: StateFlow<String> = _currentSubtitleText.asStateFlow()
+
     private val _currentVideoTrack = MutableStateFlow<VideoTrack?>(null)
     val currentVideoTrack: StateFlow<VideoTrack?> = _currentVideoTrack.asStateFlow()
 
@@ -475,6 +478,7 @@ class MpvVideoView @JvmOverloads constructor(
             "speed" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
             "track-list" to MPV.mpvFormat.MPV_FORMAT_NODE,
             "sid" to MPV.mpvFormat.MPV_FORMAT_STRING,
+            "sub-text" to MPV.mpvFormat.MPV_FORMAT_STRING,
             "aid" to MPV.mpvFormat.MPV_FORMAT_STRING,
             "vid" to MPV.mpvFormat.MPV_FORMAT_STRING,
             "eof-reached" to MPV.mpvFormat.MPV_FORMAT_FLAG,
@@ -648,6 +652,9 @@ class MpvVideoView @JvmOverloads constructor(
             "sid" -> {
                 val sid = m.getPropertyString("sid")?.toIntOrNull() ?: -1
                 _currentSubtitleTrack.value = _subtitleTracks.value.firstOrNull { it.id == sid }
+            }
+            "sub-text" -> {
+                _currentSubtitleText.value = m.getPropertyString("sub-text")?.trim().orEmpty()
             }
             "vo-configured", "video-params/w" -> {
                 if (waitingForPlaybackStart) maybeCompletePlaybackStart()

@@ -9,16 +9,15 @@ Fork of [itsmechinmoy/Dantotsu](https://github.com/itsmechinmoy/Dantotsu) integr
 
 ## Phases
 
-### Phase 1 — Fork Setup & Immersion UI Shell (Current)
+### Phase 1 — Fork Setup & Immersion UI Shell
 - [x] Fork & clone `uncripted/DantotsuImmersion`
 - [x] Add dedicated **Immersion** settings screen & preferences (`PrefName`) in Dantotsu's Settings
-- [ ] Verify APK build via GitHub Actions (`beta.yml`)
-- [ ] **Review Checkpoint #1**
+- [x] Verify baseline Android Kotlin & debug APK build locally
 
 ### Phase 2 — Core Japanese Immersion (Chimahon Port + Jimaku)
-- [ ] **Jimaku API**: Auto-search & load Japanese subtitles from episode/title metadata
-- [ ] **Dictionary & Video Player Lookup**: Yomitan-style tap-to-lookup on subtitles + OCR subtitle support
-- [ ] **Seamless Manga Reader**: Auto-detected OCR / Mokuro text regions, single-tap lookup, accidental-click protection
+- [x] **Jimaku API**: Auto-search & load Japanese subtitles from AniList ID / title + episode metadata, plus Jimaku provider tab in subtitle picker
+- [x] **Dictionary & Video Player Lookup**: Offline Yomitan ZIP dictionary importer + Japanese deinflector (with Jisho fallback), MPV `sub-text` lookup button + PixelCopy OCR fallback
+- [x] **Seamless Manga Reader**: Background auto-OCR text-region cache, single-tap bubble lookup, accidental-click protection on edge page-turn zones
 - [ ] **Review Checkpoint #2**
 
 ### Phase 3 — Extension Health Auto-Tester & Manual Anki Mining

@@ -66,7 +66,13 @@ import ani.dantotsu.NoPaddingArrayAdapter
 import ani.dantotsu.R
 import ani.dantotsu.connections.anilist.Anilist
 import ani.dantotsu.connections.crashlytics.CrashlyticsInterface
+import ani.dantotsu.connections.subtitles.JimakuSub
+import ani.dantotsu.connections.subtitles.JimakuSubtitles
 import ani.dantotsu.connections.subtitles.OpenSubRestItem
+import ani.dantotsu.immersion.DictionaryLookupSheet
+import ani.dantotsu.immersion.ImmersionOcrHelper
+import android.graphics.Bitmap
+import android.view.PixelCopy
 import ani.dantotsu.connections.subtitles.StremioSub
 import ani.dantotsu.connections.subtitles.SubSourceSub
 import ani.dantotsu.connections.subtitles.WyzieSub
@@ -541,6 +547,7 @@ class MpvPlayerActivity : AppCompatActivity() {
         exoSource = playerView.findViewById(R.id.exo_source)
         exoSettings = playerView.findViewById(R.id.exo_settings)
         exoSubtitle = playerView.findViewById(R.id.exo_sub)
+        setupImmersionLookupControl()
         exoAudioTrack = playerView.findViewById(R.id.exo_audio)
         exoChapters = playerView.findViewById(R.id.exo_chapters)
         exoChapterTime = playerView.findViewById(R.id.exo_chapter_time)
@@ -1611,6 +1618,10 @@ class MpvPlayerActivity : AppCompatActivity() {
             return null
         }
 
+        if (!isStandaloneMode && JimakuSubtitles.isConfigured()) {
+            subtitleManager.autoFetchJimakuSubtitle(media, episode.number)
+        }
+
         var resolvedSub = intent.getSerialized<Subtitle>("subtitle")
             ?: when {
                 savedSubLang == null -> when (episode.selectedSubtitle) {
@@ -2064,6 +2075,89 @@ class MpvPlayerActivity : AppCompatActivity() {
 
     fun applyOpenSubRestSubtitle(item: OpenSubRestItem) {
         subtitleManager.applyOpenSubRestSubtitle(item)
+    }
+
+    fun applyJimakuSubtitle(sub: JimakuSub) {
+        subtitleManager.applyJimakuSubtitle(sub)
+    }
+
+    private fun setupImmersionLookupControl() {
+        exoSubtitle.setOnLongClickListener {
+            openSubtitleLookup()
+            true
+        }
+        if (!PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLookupEnabled)) return
+        val parent = exoSubtitle.parent as? ViewGroup ?: return
+        val lookupBtn = ImageButton(this).apply {
+            layoutParams = exoSubtitle.layoutParams
+            setPadding(exoSubtitle.paddingLeft, exoSubtitle.paddingTop, exoSubtitle.paddingRight, exoSubtitle.paddingBottom)
+            background = exoSubtitle.background?.constantState?.newDrawable(resources)?.mutate()
+            setImageResource(R.drawable.ic_round_translate_24)
+            imageTintList = exoSubtitle.imageTintList
+            contentDescription = getString(R.string.immersion_lookup_title)
+            isFocusable = true
+            setOnClickListener { openSubtitleLookup() }
+        }
+        val idx = parent.indexOfChild(exoSubtitle)
+        parent.addView(lookupBtn, (idx + 1).coerceAtMost(parent.childCount))
+    }
+
+    fun openSubtitleLookup() {
+        val wasPlaying = playerManager.isInitialized && playerManager.mpvView.isPlaying.value
+        if (wasPlaying) playerManager.pause()
+
+        val liveSub = if (playerManager.isInitialized) {
+            playerManager.mpvView.currentSubtitleText.value.trim()
+        } else ""
+
+        if (liveSub.isNotEmpty()) {
+            showDictionaryLookup(liveSub, wasPlaying)
+            return
+        }
+
+        if (PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleOcrEnabled) && playerManager.isInitialized) {
+            val mpvView = playerManager.mpvView
+            if (mpvView.width > 0 && mpvView.height > 0 && mpvView.holder.surface.isValid) {
+                val frame = Bitmap.createBitmap(mpvView.width, mpvView.height, Bitmap.Config.ARGB_8888)
+                try {
+                    PixelCopy.request(mpvView, frame, { copyResult ->
+                        if (copyResult == PixelCopy.SUCCESS) {
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                val ocrText = try {
+                                    ImmersionOcrHelper.recognizeSubtitleBand(frame)
+                                } finally {
+                                    frame.recycle()
+                                }
+                                withContext(Dispatchers.Main) {
+                                    if (ocrText.isNotBlank()) {
+                                        showDictionaryLookup(ocrText, wasPlaying)
+                                    } else {
+                                        if (wasPlaying) playerManager.play()
+                                        snackString(getString(R.string.immersion_lookup_no_subtitle), this@MpvPlayerActivity)
+                                    }
+                                }
+                            }
+                        } else {
+                            frame.recycle()
+                            if (wasPlaying) playerManager.play()
+                            snackString(getString(R.string.immersion_lookup_no_subtitle), this@MpvPlayerActivity)
+                        }
+                    }, Handler(Looper.getMainLooper()))
+                    return
+                } catch (_: Exception) {
+                    frame.recycle()
+                }
+            }
+        }
+
+        if (wasPlaying) playerManager.play()
+        snackString(getString(R.string.immersion_lookup_no_subtitle), this)
+    }
+
+    private fun showDictionaryLookup(text: String, resumeOnDismiss: Boolean) {
+        DictionaryLookupSheet.newInstance(text).apply {
+            onDismissCallback = { if (resumeOnDismiss) playerManager.play() }
+        }.show(supportFragmentManager, "DictionaryLookupSheet")
     }
 
     private fun checkAndLoadTimestamps(forceForMkvChapters: Boolean = false) {

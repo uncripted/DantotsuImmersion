@@ -419,11 +419,12 @@ private fun OnlineTab(ui: SubtitleSheetUi) {
             ) {
                 listOf(
                     stringResource(R.string.all_providers) to "All",
+                    "Jimaku" to "Jimaku",
                     "Wyzie" to "Wyzie",
                     "OpenSubtitles" to "OpenSubtitles",
                     "SubSource" to "SubSource",
                 ).forEach { (label, value) -> SheetChip(label, ui.provider == value) { ui.onProvider(value) } }
-                listOf("English", "Spanish", "French", "German", "Portuguese", "Arabic").forEach { lang ->
+                listOf("Japanese", "English", "Spanish", "French", "German", "Portuguese", "Arabic").forEach { lang ->
                     SheetChip(lang, ui.language == lang) { ui.onLanguage(lang) }
                 }
             }

@@ -65,6 +65,8 @@ import com.google.android.material.slider.Slider
 import ani.dantotsu.GesturesListener
 import ani.dantotsu.NoPaddingArrayAdapter
 import ani.dantotsu.R
+import ani.dantotsu.immersion.DictionaryLookupSheet
+import ani.dantotsu.immersion.MangaImmersionOcrCache
 import ani.dantotsu.connections.anilist.Anilist
 import ani.dantotsu.connections.crashlytics.CrashlyticsInterface
 import ani.dantotsu.connections.discord.Discord
@@ -589,8 +591,24 @@ class MangaReaderActivity : AppCompatActivity() {
                         loadedBitmap
                     }
                     withContext(Dispatchers.Main) {
-                        ani.dantotsu.media.manga.mangareader.ocr.OcrTranslationBottomSheet.newInstance(softwareBitmap)
-                            .show(supportFragmentManager, "ocr_translate")
+                        if (PrefManager.getVal<Boolean>(PrefName.ImmersionMangaSingleTapLookup)) {
+                            scope.launch(Dispatchers.IO) {
+                                val ocr = immersionOcrCache.getOrRecognize(currentImage.url.url, softwareBitmap)
+                                val combined = ocr.blocks.joinToString(" ") { it.text }.trim()
+                                withContext(Dispatchers.Main) {
+                                    if (combined.isNotBlank()) {
+                                        DictionaryLookupSheet.newInstance(combined)
+                                            .show(supportFragmentManager, "DictionaryLookupSheet")
+                                    } else {
+                                        ani.dantotsu.media.manga.mangareader.ocr.OcrTranslationBottomSheet.newInstance(softwareBitmap)
+                                            .show(supportFragmentManager, "ocr_translate")
+                                    }
+                                }
+                            }
+                        } else {
+                            ani.dantotsu.media.manga.mangareader.ocr.OcrTranslationBottomSheet.newInstance(softwareBitmap)
+                                .show(supportFragmentManager, "ocr_translate")
+                        }
                     }
                 } else {
                     withContext(Dispatchers.Main) {
@@ -1501,8 +1519,65 @@ class MangaReaderActivity : AppCompatActivity() {
         }
     }
 
+    private val immersionOcrCache = MangaImmersionOcrCache()
+
+    private fun currentPageImageUrl(): String? {
+        if (!::chapter.isInitialized) return null
+        val chapImages = if (directionPagedBT) chapter.images().reversed() else chapter.images()
+        val pageIndex = (currentChapterPage.toInt() - 1).coerceIn(0, (chapImages.size - 1).coerceAtLeast(0))
+        return chapImages.getOrNull(pageIndex)?.url?.url
+    }
+
+    private fun prefetchImmersionOcrForCurrentPage() {
+        if (!PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAutoOcr)) return
+        if (!::chapter.isInitialized) return
+        val chapImages = if (directionPagedBT) chapter.images().reversed() else chapter.images()
+        val pageIndex = (currentChapterPage.toInt() - 1).coerceIn(0, (chapImages.size - 1).coerceAtLeast(0))
+        val currentImage = chapImages.getOrNull(pageIndex) ?: return
+        val cacheKey = currentImage.url.url
+        if (immersionOcrCache.get(cacheKey) != null) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val loadedBitmap = loadBitmap(currentImage.url, emptyList<BitmapTransformation>()) ?: return@launch
+                val softwareBitmap = if (loadedBitmap.config == Bitmap.Config.HARDWARE) {
+                    loadedBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                } else {
+                    loadedBitmap
+                }
+                immersionOcrCache.getOrRecognize(cacheKey, softwareBitmap)
+            } catch (_: Exception) {
+                // Silent background prefetch.
+            }
+        }
+    }
+
+    private fun trySingleTapImmersionLookup(event: MotionEvent?): Boolean {
+        if (event == null || isContVisible) return false
+        if (!PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAutoOcr) ||
+            !PrefManager.getVal<Boolean>(PrefName.ImmersionMangaSingleTapLookup)
+        ) return false
+        val root = binding.root
+        val viewW = root.width.toFloat()
+        val viewH = root.height.toFloat()
+        if (viewW <= 0f || viewH <= 0f) return false
+
+        // Accidental-click protection: keep left/right 22% edge zones strictly for page turning.
+        if (PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAccidentalClickGuard)) {
+            val relX = event.rawX / viewW
+            if (relX < 0.22f || relX > 0.78f) return false
+        }
+
+        val url = currentPageImageUrl() ?: return false
+        val ocrResult = immersionOcrCache.get(url) ?: return false
+        val hit = immersionOcrCache.hitTestBlock(ocrResult, event.rawX, event.rawY, viewW, viewH) ?: return false
+        DictionaryLookupSheet.newInstance(hit.text)
+            .show(supportFragmentManager, "DictionaryLookupSheet")
+        return true
+    }
+
     fun handleController(shouldShow: Boolean? = null, event: MotionEvent? = null) {
         if (!sliding) {
+            if (trySingleTapImmersionLookup(event)) return
             if (handlePagedNavigation(event)) return
 
             if (!PrefManager.getVal<Boolean>(PrefName.ShowSystemBars)) {
@@ -1527,6 +1602,7 @@ class MangaReaderActivity : AppCompatActivity() {
         }
         if (currentChapterPage != page) {
             currentChapterPage = page
+            prefetchImmersionOcrForCurrentPage()
             triggerEInkFlash()
             val chapNum = chapter.number
             val seq = synchronized(pagePersistLock) { ++pagePersistSeq }
