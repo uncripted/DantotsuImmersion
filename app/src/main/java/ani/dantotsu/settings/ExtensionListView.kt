@@ -42,6 +42,7 @@ class ExtensionListView(context: Context) {
 
     private var updateAll by mutableStateOf<(() -> Unit)?>(null)
     private var testAll by mutableStateOf<(() -> Unit)?>(null)
+    private var verifiedSourcesAction by mutableStateOf<(() -> Unit)?>(null)
 
     /** Offers "Update all" when any of the listed extensions has an update. */
     fun setUpdateAll(pending: Int, onClick: () -> Unit) {
@@ -51,6 +52,11 @@ class ExtensionListView(context: Context) {
     /** Offers "Test all" for SeAnime-style extension health checking. */
     fun setTestAll(visible: Boolean, onClick: () -> Unit) {
         testAll = onClick.takeIf { visible }
+    }
+
+    /** Offers "Verified sources" quick-add sheet for known working extensions. */
+    fun setVerifiedSources(onClick: (() -> Unit)?) {
+        verifiedSourcesAction = onClick
     }
 
     fun setBanner(text: String?, onClick: (() -> Unit)?) {
@@ -73,11 +79,21 @@ class ExtensionListView(context: Context) {
                                 .padding(12.dp),
                         )
                     }
-                    if (updateAll != null || testAll != null) {
+                    if (updateAll != null || testAll != null || verifiedSourcesAction != null) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                         ) {
+                            verifiedSourcesAction?.let { onVerified ->
+                                OutlinedButton(
+                                    onClick = onVerified,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiaryContainer),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(stringResource(R.string.immersion_verified_sources), fontFamily = PoppinsFamily, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                                }
+                            }
                             testAll?.let { onTest ->
                                 OutlinedButton(
                                     onClick = onTest,

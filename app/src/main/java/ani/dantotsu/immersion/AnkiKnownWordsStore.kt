@@ -115,6 +115,47 @@ class AnkiKnownWordsStore private constructor(context: Context) :
         return result
     }
 
+    /**
+     * Resolves familiarity for each token by checking BOTH the exact surface form and its
+     * single-word deinflected dictionary lemmas (conjugations/derivatives count as known, while
+     * multi-word phrases/idioms are never matched by substring).
+     */
+    fun resolveFamiliarityWithLemmas(words: Collection<String>): Map<String, WordFamiliarity> {
+        val unique = words.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (unique.isEmpty()) return emptyMap()
+        val candidatesByWord = HashMap<String, Set<String>>(unique.size)
+        val allQueryKeys = LinkedHashSet<String>()
+        for (w in unique) {
+            val forms = JapaneseLookupEngine.deinflectCandidates(w)
+            candidatesByWord[w] = forms
+            allQueryKeys.addAll(forms)
+        }
+        val rawMap = getFamiliarityBatch(allQueryKeys)
+        val out = HashMap<String, WordFamiliarity>(unique.size)
+        for (w in unique) {
+            val direct = rawMap[w]
+            if (direct != null && direct != WordFamiliarity.UNKNOWN) {
+                out[w] = direct
+                continue
+            }
+            val forms = candidatesByWord[w].orEmpty()
+            var best = WordFamiliarity.UNKNOWN
+            for (form in forms) {
+                val f = rawMap[form] ?: continue
+                if (f == WordFamiliarity.KNOWN) {
+                    best = WordFamiliarity.KNOWN
+                    break
+                } else if (f == WordFamiliarity.MINED && best != WordFamiliarity.KNOWN) {
+                    best = WordFamiliarity.MINED
+                } else if (f == WordFamiliarity.LEARNING && best == WordFamiliarity.UNKNOWN) {
+                    best = WordFamiliarity.LEARNING
+                }
+            }
+            if (best != WordFamiliarity.UNKNOWN) out[w] = best
+        }
+        return out
+    }
+
     fun setFamiliarity(word: String, familiarity: WordFamiliarity) {
         val clean = word.trim()
         if (clean.isEmpty()) return

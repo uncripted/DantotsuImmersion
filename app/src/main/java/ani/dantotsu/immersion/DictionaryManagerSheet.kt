@@ -178,7 +178,11 @@ class DictionaryManagerSheet : ComposeBottomSheetFragment() {
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
                                     Text(
-                                        text = "${dict.termCount} terms • rev ${dict.revision}",
+                                        text = if (dict.isFrequency) {
+                                            "Frequency • ${dict.termCount} entries • rev ${dict.revision}"
+                                        } else {
+                                            "Dictionary • ${dict.termCount} terms • rev ${dict.revision}"
+                                        },
                                         fontSize = 12.sp,
                                         fontFamily = PoppinsFamily,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,

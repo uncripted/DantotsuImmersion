@@ -25,7 +25,9 @@ Fork of [itsmechinmoy/Dantotsu](https://github.com/itsmechinmoy/Dantotsu) integr
 - [x] **Fork polish**: Fixed upstream 404 update nag on launch; defaulted Extension Installer to Private for fast installs
 
 ### Phase 4 — asbplayer-Style Annotations & Auto-Mining
-- [x] **Anki Word Knowledge DB**: SQLite store (`AnkiKnownWordsStore`) syncing known/learning words from AnkiDroid ContentProvider plus manual 1-tap familiarity cycling (`Unknown` / `Learning` / `Known` / `Mined`) in lookup
-- [x] **Subtitle Annotations**: Live asbplayer-style highlighting & underlines on the direct clickable subtitle overlay (amber = unknown, sky-blue = learning, emerald = mined, clean white = known)
-- [x] **Toggleable Hands-Free Auto-Mining**: Optional `AutoMineController` that detects unknown content words during playback, captures video screenshot + clip window + Gemini translation, exports silently to AnkiDroid & logs to **Mined cards log** (with 1-tap bulk TSV copy)
-- [x] **End-to-End Emulator Verification**: Tested launch, Extension Health Tester, Immersion Settings, live Jimaku auto-subtitle loading, direct clickable annotated subtitle lookup, and 1-tap mining on `emulator-5554`
+- [x] **Anki Word Knowledge DB**: SQLite store (`AnkiKnownWordsStore`) syncing known/learning words from AnkiDroid ContentProvider, conjugation/lemma matching (no false idiom substring matches), filler/interjection filtering, and 1-tap familiarity cycling
+- [x] **Frequency Dictionaries & Rarity Cap**: Streaming `term_meta_bank_*.json` importer (JPDB/Innocent/etc.), `#rank` pills, and configurable auto-mine frequency threshold (default Top 50,000)
+- [x] **Subtitle Annotations & Dual Popup Modes**: Live asbplayer-style underlines directly on clickable subtitles, **Compact Yomitan floating popup** + **Full bottom sheet**, toggleable pause-on-lookup, and Jidoujisho-grade styling (tags, frequency, numbered senses, example cards, matching Anki HTML)
+- [x] **Context-Buffered Smart Auto-Miner & Custom Anki/Kiku Field Mapper**: Prior/next sentence ring buffer for short lines, multi-unknown grouping (`1..5`), screenshot + clip window + Gemini 2.5 Flash translation, `AnkiFieldMappingSheet` (Kiku preset + arbitrary static fields like `IsCloze = 1`), and **Mined cards log** with TSV export
+- [x] **Verified Sources Quick-Add**: Curated & live-verified 1-tap extension installer sheet right in Extensions & Immersion settings
+- [x] **End-to-End Emulator Verification & GitHub Release**: Verified live on `emulator-5554` and tagged `v3.2.2-immersion.1`

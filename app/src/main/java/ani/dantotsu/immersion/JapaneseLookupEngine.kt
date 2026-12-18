@@ -28,11 +28,12 @@ data class LookupMatch(
     val glossaries: List<String>,
     val dictionaryTitle: String,
     val fromOnlineFallback: Boolean = false,
+    val frequency: FrequencyInfo? = null,
 )
 
 /**
- * Japanese word tokenizer, deinflector, and longest-match lookup engine against offline Yomitan
- * dictionaries, with automatic Jisho.org API fallback when no offline dictionaries are installed.
+ * Japanese word tokenizer, deinflector, filler filter, and longest-match lookup engine against
+ * offline Yomitan definition + frequency dictionaries (with Jisho.org online fallback).
  */
 object JapaneseLookupEngine {
 
@@ -66,6 +67,16 @@ object JapaneseLookupEngine {
         "て" to listOf("る"),
         "た" to listOf("る"),
         "く" to listOf("い"),
+        "ず" to listOf("る", "う", "く", "ぐ", "す", "つ", "ぬ", "ぶ", "む"),
+        "よう" to listOf("る"),
+        "おう" to listOf("う"),
+        "こう" to listOf("く"),
+        "そう" to listOf("す"),
+        "とう" to listOf("つ"),
+        "のう" to listOf("ぬ"),
+        "ぼう" to listOf("ぶ"),
+        "もう" to listOf("む"),
+        "ろう" to listOf("る"),
     )
 
     private val iStemToU = mapOf(
@@ -78,16 +89,50 @@ object JapaneseLookupEngine {
         'た' to 'つ', 'な' to 'ぬ', 'ば' to 'ぶ', 'ま' to 'む', 'ら' to 'る',
     )
 
-    private val standaloneParticles = setOf('は', 'が', 'を', 'に', 'で', 'へ', 'と', 'の', 'も', 'や', 'か', 'ね', 'よ', 'わ')
+    private val standaloneParticles = setOf(
+        'は', 'が', 'を', 'に', 'で', 'へ', 'と', 'の', 'も', 'や', 'か', 'ね', 'よ', 'わ', 'さ', 'な', 'ぞ', 'ぜ'
+    )
+
+    private val spokenFillers = setOf(
+        "あ", "ああ", "あー", "あぁ", "え", "ええ", "えー", "えっ", "えっと", "えーと",
+        "う", "うう", "うー", "うーん", "うん", "うわ", "うわあ", "お", "おお", "おー", "おい",
+        "ん", "んー", "ふ", "ふふ", "ふふふ", "はは", "ははは", "へへ", "ほほ", "くく",
+        "きゃ", "きゃあ", "わあ", "わー", "さあ", "さぁ", "まあ", "まぁ", "ねえ", "ねぇ", "なあ", "なぁ",
+        "あの", "あのー", "その", "ほら", "よし", "いや", "いやあ", "あっ", "おっ", "うっ", "くっ", "ぐっ",
+        "はっ", "ふっ", "ふん", "へえ", "へー", "ほう", "ほー", "わっ", "ぎゃ", "ぎゃあ",
+        "ア", "アー", "エ", "エー", "ウ", "ウー", "オ", "オー", "ン", "ハハ", "フフ", "キャー",
+    )
+
     private val punctuationChars = setOf(
         ' ', '\t', '\n', '\r', '　', '。', '、', '！', '？', '!', '?', '.', ',', ':', ';',
-        '「', '」', '『', '』', '（', '）', '(', ')', '【', '】', '[', ']', '…', '・', '—', '―', 'ー'
+        '「', '」', '『', '』', '（', '）', '(', ')', '【', '】', '[', ']', '…', '・', '—', '―', 'ー', '♪', '〜', '~'
     )
 
     /**
-     * Segments a Japanese sentence into natural word tokens using longest-match against enabled
-     * offline dictionaries (when installed), falling back to script-boundary + okurigana rules.
+     * Returns true if [word] is a non-lexical filler, single-kana interjection (like 'さ', 'ね', 'あ'),
+     * or repeated vocalization that should NOT be highlighted as unknown or auto-mined.
      */
+    fun isNoiseOrFillerWord(word: String): Boolean {
+        val clean = word.trim()
+        if (clean.isEmpty()) return true
+        val hira = katakanaToHiragana(clean)
+        if (clean in spokenFillers || hira in spokenFillers) return true
+        // Single-character kana (no kanji) is almost always a particle or interjection ('さ', 'ね', 'よ', 'あ').
+        if (clean.length == 1 && !isKanji(clean[0])) return true
+        // Pure elongated/repeated kana vocalizations like ああああ, ううう, ー, っっ.
+        val stripped = hira.replace("ー", "").replace("っ", "").replace("ぁ", "").replace("ぃ", "")
+            .replace("ぅ", "").replace("ぇ", "").replace("ぉ", "")
+        if (stripped.isEmpty()) return true
+        if (stripped.all { it == stripped[0] } && !isKanji(stripped[0])) return true
+        return false
+    }
+
+    /**
+     * Exposes single-word deinflected base-form candidates (verb/adj conjugations -> dictionary form)
+     * so known-word checks treat inflected forms of an Anki word as known without matching idioms.
+     */
+    fun deinflectCandidates(surface: String): Set<String> = expandCandidates(surface)
+
     fun tokenize(context: Context, sentence: String): List<SubtitleToken> {
         if (sentence.isEmpty()) return emptyList()
         val store = YomitanDictionaryStore.getInstance(context)
@@ -105,15 +150,12 @@ object JapaneseLookupEngine {
                 continue
             }
 
-            // Keep standalone hiragana particles separate when followed by katakana/kanji so
-            // e.g. 'のドア' never falsely merges 'のド' into 'のど' ("throat").
             if (ch in standaloneParticles && i + 1 < n && (isKatakana(sentence[i + 1]) || isKanji(sentence[i + 1]))) {
                 tokens.add(SubtitleToken(ch.toString(), i, i + 1, isWord = true))
                 i++
                 continue
             }
 
-            // 1. Greedy dictionary longest-match when offline Yomitan dictionaries exist.
             if (hasDict) {
                 val matchedLen = findLongestDictionarySpan(store, sentence, i)
                 if (matchedLen >= 2) {
@@ -123,7 +165,6 @@ object JapaneseLookupEngine {
                 }
             }
 
-            // 2. Heuristic Japanese script-class tokenizer (katakana runs, kanji+okurigana, latin runs).
             val end = heuristicTokenEnd(sentence, i)
             tokens.add(SubtitleToken(sentence.substring(i, end), i, end, isWord = true))
             i = end
@@ -131,10 +172,6 @@ object JapaneseLookupEngine {
         return tokens
     }
 
-    /**
-     * Resolves a tapped character index to either the containing token's start offset (when
-     * [snapToToken] is true — e.g. tapping 'キ' inside 'スキル' snaps to 'スキル') or the exact index.
-     */
     fun resolveLookupSpan(
         context: Context,
         sentence: String,
@@ -176,7 +213,7 @@ object JapaneseLookupEngine {
             val offline = lookupOffline(store, slice, preferredSurface)
             if (offline.isNotEmpty()) return offline
         }
-        return lookupJishoFallback(preferredSurface?.takeIf { it.isNotBlank() } ?: slice)
+        return lookupJishoFallback(store, preferredSurface?.takeIf { it.isNotBlank() } ?: slice)
     }
 
     fun lookupAtOffset(context: Context, sentence: String, offset: Int): List<LookupMatch> =
@@ -222,7 +259,6 @@ object JapaneseLookupEngine {
             }
             isKanji(first) -> {
                 while (i < n && isKanji(sentence[i])) i++
-                // Attach short okurigana if not starting with a standalone particle.
                 var okuri = 0
                 while (i < n && isHiragana(sentence[i]) && okuri < 4) {
                     if (okuri == 0 && sentence[i] in standaloneParticles) break
@@ -249,7 +285,7 @@ object JapaneseLookupEngine {
     private fun isSeparator(ch: Char): Boolean = ch in punctuationChars && ch != 'ー'
     private fun isHiragana(ch: Char): Boolean = ch in '\u3040'..'\u309F'
     private fun isKatakana(ch: Char): Boolean = ch in '\u30A0'..'\u30FF'
-    private fun isKanji(ch: Char): Boolean =
+    internal fun isKanji(ch: Char): Boolean =
         ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF' || ch == '々'
 
     private fun lookupOffline(
@@ -287,6 +323,7 @@ object JapaneseLookupEngine {
             }
         }
 
+        val hasFreq = store.hasEnabledFrequencyDictionaries()
         val matches = mutableListOf<LookupMatch>()
         val seen = HashSet<String>()
         for ((surface, forms) in surfaceToCandidates) {
@@ -295,6 +332,7 @@ object JapaneseLookupEngine {
                 for (hit in hits) {
                     val key = "${hit.dictionaryTitle}|${hit.term}|${hit.reading}"
                     if (seen.add(key)) {
+                        val freq = if (hasFreq) store.getBestFrequency(hit.term, hit.reading) else null
                         matches.add(
                             LookupMatch(
                                 term = hit.term,
@@ -303,6 +341,7 @@ object JapaneseLookupEngine {
                                 tags = hit.tags,
                                 glossaries = hit.glossaries,
                                 dictionaryTitle = hit.dictionaryTitle,
+                                frequency = freq,
                             )
                         )
                     }
@@ -335,15 +374,16 @@ object JapaneseLookupEngine {
         return out
     }
 
-    private fun katakanaToHiragana(text: String): String = buildString(text.length) {
+    internal fun katakanaToHiragana(text: String): String = buildString(text.length) {
         for (ch in text) {
             if (ch in '\u30A1'..'\u30F6') append((ch.code - 0x60).toChar()) else append(ch)
         }
     }
 
-    private fun lookupJishoFallback(slice: String): List<LookupMatch> {
+    private fun lookupJishoFallback(store: YomitanDictionaryStore, slice: String): List<LookupMatch> {
         val query = slice.takeWhile { !isSeparator(it) }.take(10)
         if (query.isBlank()) return emptyList()
+        val hasFreq = store.hasEnabledFrequencyDictionaries()
         return try {
             val url = "https://jisho.org/api/v1/search/words".toHttpUrl().newBuilder()
                 .addQueryParameter("keyword", query)
@@ -372,6 +412,7 @@ object JapaneseLookupEngine {
                     if (glosses.isEmpty()) return@mapNotNull null
                     val pos = senses.firstOrNull()?.jsonObject?.get("parts_of_speech")?.jsonArray
                         ?.firstOrNull()?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val freq = if (hasFreq) store.getBestFrequency(term, reading) else null
                     LookupMatch(
                         term = term,
                         reading = reading,
@@ -380,6 +421,7 @@ object JapaneseLookupEngine {
                         glossaries = glosses,
                         dictionaryTitle = "Jisho (Online)",
                         fromOnlineFallback = true,
+                        frequency = freq,
                     )
                 }
             }

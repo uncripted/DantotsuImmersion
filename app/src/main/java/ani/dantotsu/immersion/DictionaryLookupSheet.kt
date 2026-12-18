@@ -3,7 +3,6 @@ package ani.dantotsu.immersion
 import android.content.DialogInterface
 import android.os.Bundle
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,8 +18,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -57,8 +54,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Clean tokenized Japanese dictionary lookup, familiarity tagging, and Anki mining sheet
- * for anime subtitles and manga OCR.
+ * Full-sheet Japanese dictionary lookup, familiarity tagging, and Anki mining sheet
+ * rendered with Jidoujisho-grade styling.
  */
 class DictionaryLookupSheet : ComposeBottomSheetFragment() {
 
@@ -112,7 +109,7 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
         LaunchedEffect(matches, dbRevision) {
             if (matches.isEmpty()) return@LaunchedEffect
             familiarityByTerm = withContext(Dispatchers.IO) {
-                knownStore.getFamiliarityBatch(matches.map { it.term })
+                knownStore.resolveFamiliarityWithLemmas(matches.map { it.term })
             }
         }
 
@@ -153,7 +150,6 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                     }
                 }
 
-                // Natural inline sentence: tap any word to snap to its full token; long-press for exact char.
                 if (sentence.isNotBlank()) {
                     var sentenceLayout by remember(sentence) { mutableStateOf<TextLayoutResult?>(null) }
                     val highlightBg = MaterialTheme.colorScheme.primaryContainer
@@ -248,16 +244,17 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                         LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 360.dp),
+                                .heightIn(max = 380.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             itemsIndexed(matches, key = { idx, m -> "${idx}_${m.dictionaryTitle}_${m.term}_${m.reading}" }) { idx, match ->
                                 val itemKey = "${idx}_${match.term}"
                                 val fam = familiarityByTerm[match.term] ?: WordFamiliarity.UNKNOWN
-                                MatchCard(
+                                JidoujishoMatchCard(
                                     match = match,
                                     familiarity = fam,
                                     isMining = miningKey == itemKey,
+                                    compact = false,
                                     onCycleFamiliarity = {
                                         val next = when (fam) {
                                             WordFamiliarity.UNKNOWN -> WordFamiliarity.LEARNING
@@ -272,7 +269,7 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                                         }
                                     },
                                     onMine = {
-                                        if (miningKey != null) return@MatchCard
+                                        if (miningKey != null) return@JidoujishoMatchCard
                                         miningKey = itemKey
                                         coroutineScope.launch(Dispatchers.IO) {
                                             val translation = if (GeminiTranslator.isConfigured()) {
@@ -284,11 +281,13 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                                                     expression = match.term,
                                                     reading = match.reading,
                                                     meaning = match.glossaries.take(4).joinToString("; "),
+                                                    styledGlossaryHtml = JidoujishoFormatter.toAnkiGlossaryHtml(match),
                                                     sentence = sentence,
                                                     sentenceTranslation = translation,
                                                     sourceTitle = sourceTitle,
                                                     clipWindow = clipWindow,
                                                     screenshotPath = screenshotPath,
+                                                    frequencyDisplay = match.frequency?.let { "${it.dictionaryTitle} #${it.display}" },
                                                 ),
                                             )
                                             withContext(Dispatchers.Main) {
@@ -309,115 +308,6 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                 }
             }
         }
-    }
-
-    @Composable
-    private fun MatchCard(
-        match: LookupMatch,
-        familiarity: WordFamiliarity,
-        isMining: Boolean,
-        onCycleFamiliarity: () -> Unit,
-        onMine: () -> Unit,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainer)
-                .padding(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Bottom,
-                    ) {
-                        Text(
-                            text = match.term,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        if (match.reading.isNotBlank() && match.reading != match.term) {
-                            Text(
-                                text = match.reading,
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(top = 2.dp),
-                    ) {
-                        val famLabel = when (familiarity) {
-                            WordFamiliarity.UNKNOWN -> "Unknown"
-                            WordFamiliarity.LEARNING -> "Learning"
-                            WordFamiliarity.KNOWN -> "Known"
-                            WordFamiliarity.MINED -> "Mined"
-                        }
-                        Text(
-                            text = famLabel,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = PoppinsFamily,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(MaterialTheme.colorScheme.secondaryContainer)
-                                .clickable { onCycleFamiliarity() }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                        Text(
-                            text = listOf(match.dictionaryTitle, match.tags).filter { it.isNotBlank() }.joinToString(" • "),
-                            fontSize = 11.sp,
-                            fontFamily = PoppinsFamily,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                FilledTonalButton(
-                    enabled = !isMining,
-                    onClick = onMine,
-                    shape = RoundedCornerShape(10.dp),
-                ) {
-                    Text(
-                        text = if (isMining) getString(R.string.immersion_mining) else getString(R.string.immersion_mine),
-                        fontSize = 12.sp,
-                        fontFamily = PoppinsFamily,
-                    )
-                }
-            }
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 6.dp),
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-            )
-            match.glossaries.take(6).forEachIndexed { idx, gloss ->
-                val cleaned = formatGlossaryForDisplay(gloss)
-                if (cleaned.isNotBlank()) {
-                    Text(
-                        text = "${idx + 1}. $cleaned",
-                        fontSize = 13.sp,
-                        fontFamily = PoppinsFamily,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(bottom = 3.dp),
-                    )
-                }
-            }
-        }
-    }
-
-    private fun formatGlossaryForDisplay(raw: String): String {
-        return raw
-            .replace(Regex("""\s+forms\s+Ø.*$"""), "")
-            .replace(Regex("""\s+JMdict\s*\|\s*Tatoeba.*$"""), "")
-            .replace(Regex("""\s+JMdict\s*$"""), "")
-            .trim()
     }
 
     companion object {

@@ -147,7 +147,7 @@ private fun buildAnnotatedSubtitle(
 ): AnnotatedString {
     val tokens = JapaneseLookupEngine.tokenize(context, sentence)
     val contentWords = tokens.filter { it.isWord && isAnnotatableContentWord(it.text) }
-    val famMap = store.getFamiliarityBatch(contentWords.map { it.text })
+    val famMap = store.resolveFamiliarityWithLemmas(contentWords.map { it.text })
 
     return buildAnnotatedString {
         append(sentence)
@@ -175,8 +175,8 @@ private fun buildAnnotatedSubtitle(
 }
 
 internal fun isAnnotatableContentWord(word: String): Boolean {
-    if (word.isBlank()) return false
-    // Kanji words (any length) or multi-character katakana/hiragana words (skip 1-char particles/kana).
+    if (JapaneseLookupEngine.isNoiseOrFillerWord(word)) return false
+    // Kanji words (any length) or multi-character katakana/hiragana lexical words.
     val hasKanji = word.any { it in '\u4E00'..'\u9FFF' || it in '\u3400'..'\u4DBF' }
     if (hasKanji) return true
     val isKatakanaWord = word.length >= 2 && word.all { it in '\u30A0'..'\u30FF' || it == 'ー' }

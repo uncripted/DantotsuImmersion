@@ -196,3 +196,14 @@
 -dontwarn aQute.bnd.annotation.**
 -dontwarn com.ctc.wstx.shaded.msv_core.driver.textui.Driver
 -dontwarn org.osgi.framework.**
+
+#############################################
+# Language Immersion & Jimaku Serialization
+#############################################
+-keep class ani.dantotsu.immersion.AnkiFieldRule { *; }
+-keep class ani.dantotsu.immersion.AnkiFieldRule$$serializer { *; }
+-keep class ani.dantotsu.connections.subtitles.JimakuEntry { *; }
+-keep class ani.dantotsu.connections.subtitles.JimakuEntry$$serializer { *; }
+-keep class ani.dantotsu.connections.subtitles.JimakuFile { *; }
+-keep class ani.dantotsu.connections.subtitles.JimakuFile$$serializer { *; }
+

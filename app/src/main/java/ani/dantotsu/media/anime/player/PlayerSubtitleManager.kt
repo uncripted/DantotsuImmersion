@@ -75,6 +75,7 @@ class PlayerSubtitleManager(
     @Volatile var pendingSubtitleLabel: String? = null
     @Volatile var pendingSubtitleUrl: String? = null
     @Volatile var pendingTrackId: String? = null
+    @Volatile private var pendingRestoredSub: (() -> Unit)? = null
     /** Default-language auto selection. Setting a new label (a new video) re-enables auto selection. */
     @Volatile var initialSubtitleLabel: String? = null
         set(value) {
@@ -469,12 +470,27 @@ class PlayerSubtitleManager(
                     file.name.endsWith(".ttml", ignoreCase = true) -> MIME_TTML
                     else -> MIME_SRT
                 }
-                applySubtitleFromFile(file, saved.language, mimeType, saved.displayName, saved.id, saved.provider)
+                // Defer until MPV finishes loading the video so loadMedia() does not wipe the external track.
+                pendingRestoredSub = {
+                    applySubtitleFromFile(file, saved.language, mimeType, saved.displayName, saved.id, saved.provider)
+                }
+                if ((getMpv()?.duration?.value ?: 0L) > 0L) {
+                    val action = pendingRestoredSub
+                    pendingRestoredSub = null
+                    action?.invoke()
+                }
                 return true
             }
         }
         if (!saved.url.isNullOrBlank()) {
-            applyOnlineSubtitleUrl(saved.url, saved.id, saved.language, saved.displayName, saved.provider)
+            pendingRestoredSub = {
+                applyOnlineSubtitleUrl(saved.url, saved.id, saved.language, saved.displayName, saved.provider)
+            }
+            if ((getMpv()?.duration?.value ?: 0L) > 0L) {
+                val action = pendingRestoredSub
+                pendingRestoredSub = null
+                action?.invoke()
+            }
             return true
         }
         return false
@@ -909,6 +925,11 @@ class PlayerSubtitleManager(
     }
 
     fun checkTracksForPendingSubtitles(tracks: List<SubtitleTrack>) {
+        pendingRestoredSub?.let { restore ->
+            pendingRestoredSub = null
+            activity.runOnUiThread { restore() }
+            return
+        }
         val userLabel = pendingSubtitleLabel
         val userUrl = pendingSubtitleUrl
         if (userLabel == null && userUrl == null && (autoSelectSuppressed || !PrefManager.getVal<Boolean>(PrefName.Subtitles))) {

@@ -16,11 +16,13 @@ data class MinedCard(
     val expression: String,
     val reading: String,
     val meaning: String,
+    val styledGlossaryHtml: String? = null,
     val sentence: String,
     val sentenceTranslation: String? = null,
     val sourceTitle: String? = null,
     val clipWindow: String? = null,
     val screenshotPath: String? = null,
+    val frequencyDisplay: String? = null,
 )
 
 enum class AnkiExportOutcome {
@@ -30,8 +32,8 @@ enum class AnkiExportOutcome {
 }
 
 /**
- * Exports mined immersion flashcards (with optional screenshot + Gemini sentence translation +
- * clip timestamp metadata) to AnkiDroid and logs them into AnkiKnownWordsStore.
+ * Exports mined immersion flashcards to AnkiDroid using customizable AnkiFieldMapping rules
+ * (supporting Kiku / Lapis / arbitrary custom fields like IsCloze) and Jidoujisho-styled HTML.
  */
 object AnkiDroidExporter {
     private const val ANKI_AUTHORITY = "com.ichi2.anki.flashcards"
@@ -54,6 +56,13 @@ object AnkiDroidExporter {
         }
     }
 
+    fun detectModelFieldNames(context: Context): List<String> {
+        val preferred = PrefManager.getVal<String>(PrefName.ImmersionAnkiModel).trim()
+        return runCatching {
+            findModelDetails(context.contentResolver, preferred)?.second.orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
     fun export(
         context: Context,
         card: MinedCard,
@@ -62,21 +71,23 @@ object AnkiDroidExporter {
         val deckName = PrefManager.getVal<String>(PrefName.ImmersionAnkiDeck).trim().ifEmpty { "Dantotsu Immersion" }
         val modelName = PrefManager.getVal<String>(PrefName.ImmersionAnkiModel).trim()
 
-        // 1. Try direct AnkiDroid ContentProvider API (works completely hands-free in background).
         val addedDirectly = tryInsertViaContentProvider(context, card, deckName, modelName)
         AnkiKnownWordsStore.getInstance(context).recordMinedCard(card, exportedToAnki = addedDirectly)
         if (addedDirectly) {
             return AnkiExportOutcome.ADDED_DIRECTLY
         }
 
-        // 2. Interactive intent fallback (only for manual mining; auto-mining stays silent & hands-free).
         if (allowInteractiveFallback && trySendFlashcardIntent(context, card, deckName)) {
             return AnkiExportOutcome.OPENED_ANKIDROID_INTENT
         }
 
-        // 3. Final fallback: copy clean Anki-ready TSV line to clipboard for manual mining.
         if (allowInteractiveFallback) {
-            val tsv = "${card.expression}\t${buildBackHtml(card, null)}"
+            val rules = AnkiFieldMapping.loadRules()
+            val tsv = rules.joinToString("\t") { r ->
+                AnkiFieldMapping.renderTemplate(r.valueTemplate, card, null)
+                    .replace("\t", " ")
+                    .replace("\n", "<br>")
+            }
             copyToClipboard(tsv, false)
         }
         return AnkiExportOutcome.COPIED_TO_CLIPBOARD
@@ -91,11 +102,11 @@ object AnkiDroidExporter {
         return try {
             val resolver = context.contentResolver
             val deckId = findOrCreateDeckId(resolver, deckName) ?: return false
-            val modelInfo = findModelInfo(resolver, modelName) ?: return false
-            val (modelId, fieldCount) = modelInfo
+            val modelDetails = findModelDetails(resolver, modelName) ?: return false
+            val (modelId, realFieldNames) = modelDetails
 
             val ankiMediaName = card.screenshotPath?.let { uploadMediaToAnki(context, File(it)) }
-            val fields = buildFieldsForModel(card, fieldCount, ankiMediaName)
+            val fields = buildFieldsForModel(card, realFieldNames, ankiMediaName)
             val cv = ContentValues().apply {
                 put("mid", modelId)
                 put("flds", fields.joinToString("\u001F"))
@@ -139,49 +150,62 @@ object AnkiDroidExporter {
         return created?.lastPathSegment?.toLongOrNull()
     }
 
-    private fun findModelInfo(resolver: android.content.ContentResolver, preferredName: String): Pair<Long, Int>? {
-        var fallback: Pair<Long, Int>? = null
+    private fun findModelDetails(
+        resolver: android.content.ContentResolver,
+        preferredName: String,
+    ): Pair<Long, List<String>>? {
+        var fallback: Pair<Long, List<String>>? = null
         resolver.query(MODELS_URI, arrayOf("_id", "name", "field_names"), null, null, null)?.use { c ->
             while (c.moveToNext()) {
                 val id = c.getLong(0)
                 val name = c.getString(1).orEmpty()
-                val fieldsCount = c.getString(2)?.split("\u001F")?.size?.coerceAtLeast(2) ?: 2
-                if (fallback == null) fallback = id to fieldsCount
+                val names = c.getString(2)?.split("\u001F")?.filter { it.isNotBlank() }.orEmpty()
+                    .ifEmpty { listOf("Front", "Back") }
+                if (fallback == null) fallback = id to names
                 if (preferredName.isNotBlank() && name.equals(preferredName, ignoreCase = true)) {
-                    return id to fieldsCount
+                    return id to names
                 }
             }
         }
         return fallback
     }
 
-    private fun buildFieldsForModel(card: MinedCard, fieldCount: Int, mediaFileName: String?): List<String> {
-        if (fieldCount <= 2) {
+    private fun buildFieldsForModel(
+        card: MinedCard,
+        realFieldNames: List<String>,
+        mediaFileName: String?,
+    ): List<String> {
+        val rules = AnkiFieldMapping.loadRules()
+        val rulesByLower = rules.associateBy { it.fieldName.trim().lowercase() }
+
+        // First try exact field-name matching (ideal for Kiku, Lapis, and custom note types).
+        var matchedAny = false
+        val mapped = realFieldNames.map { fieldName ->
+            val rule = rulesByLower[fieldName.trim().lowercase()]
+            if (rule != null) {
+                matchedAny = true
+                AnkiFieldMapping.renderTemplate(rule.valueTemplate, card, mediaFileName)
+            } else {
+                ""
+            }
+        }
+        if (matchedAny) return mapped
+
+        // Fallback for generic Basic (2-field) models.
+        if (realFieldNames.size <= 2) {
             val front = if (card.sentence.isNotBlank()) "${card.expression}<br><small>${card.sentence}</small>" else card.expression
             return listOf(front, buildBackHtml(card, mediaFileName))
         }
-        val imageHtml = mediaFileName?.let { "<img src=\"$it\">" }.orEmpty()
-        val meta = listOfNotNull(card.sourceTitle?.takeIf { it.isNotBlank() }, card.clipWindow?.takeIf { it.isNotBlank() })
-            .joinToString(" • ")
-        val base = listOf(
-            card.expression,
-            card.reading,
-            card.meaning,
-            card.sentence,
-            card.sentenceTranslation.orEmpty(),
-            imageHtml,
-            meta,
-        )
-        return List(fieldCount) { idx -> base.getOrElse(idx) { "" } }
+        return realFieldNames.indices.map { idx ->
+            rules.getOrNull(idx)?.let { AnkiFieldMapping.renderTemplate(it.valueTemplate, card, mediaFileName) }.orEmpty()
+        }
     }
 
     private fun buildBackHtml(card: MinedCard, mediaFileName: String?): String = buildString {
-        if (card.reading.isNotBlank() && card.reading != card.expression) {
-            append("<b>${card.reading}</b><br>")
-        }
-        append(card.meaning)
+        val gloss = card.styledGlossaryHtml?.takeIf { it.isNotBlank() } ?: card.meaning
+        append(gloss)
         if (card.sentence.isNotBlank()) {
-            append("<br><br>${card.sentence}")
+            append("<br><br>${JidoujishoFormatter.highlightWordInSentenceHtml(card.sentence, card.expression)}")
         }
         if (!card.sentenceTranslation.isNullOrBlank()) {
             append("<br><i>${card.sentenceTranslation}</i>")

@@ -5,17 +5,24 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import androidx.lifecycle.lifecycleScope
 import ani.dantotsu.R
+import ani.dantotsu.immersion.AnkiFieldMapping
+import ani.dantotsu.immersion.AnkiFieldMappingSheet
 import ani.dantotsu.immersion.AnkiKnownWordsStore
 import ani.dantotsu.immersion.DictionaryManagerSheet
 import ani.dantotsu.immersion.MinedCardsHistorySheet
+import ani.dantotsu.immersion.VerifiedExtensionsSheet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import ani.dantotsu.settings.rows.Kind
+import ani.dantotsu.settings.rows.Row
 import ani.dantotsu.settings.rows.Section
 import ani.dantotsu.settings.rows.SettingsHost
 import ani.dantotsu.settings.rows.SettingsScreen
 import ani.dantotsu.settings.rows.SettingsScreenActivity
 import ani.dantotsu.settings.rows.actionRow
+import ani.dantotsu.settings.rows.choiceRow
+import ani.dantotsu.settings.rows.stepperRow
 import ani.dantotsu.settings.rows.switchRow
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
@@ -57,6 +64,26 @@ object ImmersionScreen : SettingsScreen(
                 summary = R.string.immersion_subtitle_lookup_desc,
                 icon = R.drawable.ic_round_translate_24,
                 refresh = true,
+            ),
+            choiceRow(
+                key = PrefName.ImmersionPopupStyle,
+                title = R.string.immersion_popup_style,
+                summary = R.string.immersion_popup_style_desc,
+                icon = R.drawable.ic_round_subtitles_24,
+                labels = { ctx ->
+                    listOf(
+                        ctx.getString(R.string.immersion_popup_compact),
+                        ctx.getString(R.string.immersion_popup_full),
+                    )
+                },
+                enabled = { PrefManager.getVal(PrefName.ImmersionSubtitleLookupEnabled) },
+            ),
+            switchRow(
+                key = PrefName.ImmersionPauseOnLookup,
+                title = R.string.immersion_pause_on_lookup,
+                summary = R.string.immersion_pause_on_lookup_desc,
+                icon = R.drawable.ic_round_subtitles_24,
+                enabled = { PrefManager.getVal(PrefName.ImmersionSubtitleLookupEnabled) },
             ),
             switchRow(
                 key = PrefName.ImmersionSubtitleSnapToToken,
@@ -124,6 +151,17 @@ object ImmersionScreen : SettingsScreen(
                 icon = R.drawable.ic_round_collections_bookmark_24,
                 secret = false,
             ),
+            actionRow(
+                id = "immersion_anki_field_mapping",
+                title = R.string.immersion_anki_field_mapping,
+                summary = R.string.immersion_anki_field_mapping_desc,
+                icon = R.drawable.ic_round_collections_bookmark_24,
+                opensScreen = true,
+                current = { "${AnkiFieldMapping.loadRules().size} field(s) mapped" },
+                onClick = { host, _ ->
+                    AnkiFieldMappingSheet().show(host.activity.supportFragmentManager, "AnkiFieldMappingSheet")
+                },
+            ),
             textPrefRow(
                 key = PrefName.ImmersionGeminiApiKey,
                 title = R.string.immersion_gemini_api_key,
@@ -150,6 +188,37 @@ object ImmersionScreen : SettingsScreen(
                 summary = R.string.immersion_auto_mine_desc,
                 icon = R.drawable.ic_round_auto_awesome_24,
                 enabled = { PrefManager.getVal(PrefName.ImmersionAnnotationsEnabled) },
+                refresh = true,
+            ),
+            stepperRow(
+                key = PrefName.ImmersionAutoMineMaxUnknowns,
+                title = R.string.immersion_auto_mine_max_unknowns,
+                summary = R.string.immersion_auto_mine_max_unknowns_desc,
+                icon = R.drawable.ic_round_auto_awesome_24,
+                from = 1f,
+                to = 5f,
+                step = 1f,
+                format = { _, v -> "${v.toInt()} word(s)" },
+                enabled = { PrefManager.getVal<Boolean>(PrefName.ImmersionAnnotationsEnabled) && PrefManager.getVal<Boolean>(PrefName.ImmersionAutoMineEnabled) },
+            ),
+            Row(
+                id = PrefName.ImmersionAutoMineMaxFreq.name,
+                title = R.string.immersion_auto_mine_max_freq,
+                summary = R.string.immersion_auto_mine_max_freq_desc,
+                icon = R.drawable.ic_round_auto_awesome_24,
+                keys = listOf(PrefName.ImmersionAutoMineMaxFreq),
+                enabled = { PrefManager.getVal<Boolean>(PrefName.ImmersionAnnotationsEnabled) && PrefManager.getVal<Boolean>(PrefName.ImmersionAutoMineEnabled) },
+                kind = Kind.Choice(
+                    labels = { freqChoices.map { it.first } },
+                    get = {
+                        val cur = PrefManager.getVal<Int>(PrefName.ImmersionAutoMineMaxFreq)
+                        freqChoices.indexOfFirst { it.second == cur }.coerceAtLeast(0)
+                    },
+                    set = { host, idx ->
+                        PrefManager.setVal(PrefName.ImmersionAutoMineMaxFreq, freqChoices[idx].second)
+                        host.refresh()
+                    },
+                ),
             ),
             actionRow(
                 id = "immersion_anki_sync",
@@ -194,7 +263,26 @@ object ImmersionScreen : SettingsScreen(
                 summary = R.string.immersion_extension_auto_test_desc,
                 icon = R.drawable.ic_round_search_sources_24,
             ),
+            actionRow(
+                id = "immersion_verified_sources",
+                title = R.string.immersion_verified_sources,
+                summary = R.string.immersion_verified_sources_desc,
+                icon = R.drawable.ic_circle_check,
+                opensScreen = true,
+                onClick = { host, _ ->
+                    VerifiedExtensionsSheet().show(host.activity.supportFragmentManager, "VerifiedExtensionsSheet")
+                },
+            ),
         )),
+    )
+
+    private val freqChoices = listOf(
+        "No limit (all words)" to 0,
+        "Top 10,000" to 10_000,
+        "Top 20,000" to 20_000,
+        "Top 30,000" to 30_000,
+        "Top 50,000" to 50_000,
+        "Top 100,000" to 100_000,
     )
 
     private fun textPrefRow(

@@ -26,6 +26,7 @@ data class InstalledDictionary(
     val termCount: Int,
     val enabled: Boolean,
     val priority: Int,
+    val isFrequency: Boolean = false,
 )
 
 data class DictionaryTermEntry(
@@ -38,9 +39,17 @@ data class DictionaryTermEntry(
     val dictionaryPriority: Int,
 )
 
+data class FrequencyInfo(
+    val rank: Int,
+    val display: String,
+    val dictionaryTitle: String,
+)
+
 /**
- * Offline SQLite store for standard Yomitan / Yomichan ZIP dictionaries (index.json + term_bank_*.json).
- * Streams term_bank JSON directly from ZipInputStream via android.util.JsonReader to keep RAM usage minimal.
+ * Offline SQLite store for standard Yomitan / Yomichan ZIP dictionaries:
+ * - Definition dictionaries (index.json + term_bank_*.json)
+ * - Frequency dictionaries (index.json + term_meta_bank_*.json, e.g. JPDB, Innocent, Netflix)
+ * Streams JSON directly from ZipInputStream via android.util.JsonReader to keep RAM usage < 2 MB.
  */
 class YomitanDictionaryStore private constructor(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
@@ -59,7 +68,8 @@ class YomitanDictionaryStore private constructor(context: Context) :
                 revision TEXT NOT NULL,
                 term_count INTEGER NOT NULL DEFAULT 0,
                 enabled INTEGER NOT NULL DEFAULT 1,
-                priority INTEGER NOT NULL DEFAULT 0
+                priority INTEGER NOT NULL DEFAULT 0,
+                is_frequency INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -80,16 +90,40 @@ class YomitanDictionaryStore private constructor(context: Context) :
         db.execSQL("CREATE INDEX idx_terms_term ON terms(term)")
         db.execSQL("CREATE INDEX idx_terms_reading ON terms(reading)")
         db.execSQL("CREATE INDEX idx_terms_dict ON terms(dict_id)")
+        createFrequenciesTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Initial schema version 1.
+        if (oldVersion < 2) {
+            runCatching {
+                db.execSQL("ALTER TABLE dictionaries ADD COLUMN is_frequency INTEGER NOT NULL DEFAULT 0")
+            }
+            createFrequenciesTable(db)
+        }
+    }
+
+    private fun createFrequenciesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS frequencies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dict_id INTEGER NOT NULL,
+                term TEXT NOT NULL,
+                reading TEXT NOT NULL,
+                rank INTEGER NOT NULL,
+                display TEXT NOT NULL,
+                FOREIGN KEY(dict_id) REFERENCES dictionaries(id) ON DELETE CASCADE
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_freq_term ON frequencies(term)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_freq_dict ON frequencies(dict_id)")
     }
 
     fun listDictionaries(): List<InstalledDictionary> {
         val result = mutableListOf<InstalledDictionary>()
         readableDatabase.rawQuery(
-            "SELECT id, title, revision, term_count, enabled, priority FROM dictionaries ORDER BY priority ASC, id ASC",
+            "SELECT id, title, revision, term_count, enabled, priority, is_frequency FROM dictionaries ORDER BY priority ASC, id ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -101,6 +135,7 @@ class YomitanDictionaryStore private constructor(context: Context) :
                         termCount = c.getInt(3),
                         enabled = c.getInt(4) != 0,
                         priority = c.getInt(5),
+                        isFrequency = c.getInt(6) != 0,
                     )
                 )
             }
@@ -109,9 +144,17 @@ class YomitanDictionaryStore private constructor(context: Context) :
     }
 
     fun hasEnabledDictionaries(): Boolean {
-        readableDatabase.rawQuery("SELECT 1 FROM dictionaries WHERE enabled = 1 LIMIT 1", null).use { c ->
-            return c.moveToFirst()
-        }
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM dictionaries WHERE enabled = 1 AND is_frequency = 0 LIMIT 1",
+            null
+        ).use { c -> return c.moveToFirst() }
+    }
+
+    fun hasEnabledFrequencyDictionaries(): Boolean {
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM dictionaries WHERE enabled = 1 AND is_frequency = 1 LIMIT 1",
+            null
+        ).use { c -> return c.moveToFirst() }
     }
 
     fun setDictionaryEnabled(id: Long, enabled: Boolean) {
@@ -132,7 +175,7 @@ class YomitanDictionaryStore private constructor(context: Context) :
             SELECT t.term, t.reading, t.tags, t.score, t.glossary, d.title, d.priority
             FROM terms t
             INNER JOIN dictionaries d ON d.id = t.dict_id
-            WHERE d.enabled = 1 AND (t.term IN ($placeholders) OR t.reading IN ($placeholders))
+            WHERE d.enabled = 1 AND d.is_frequency = 0 AND (t.term IN ($placeholders) OR t.reading IN ($placeholders))
             ORDER BY d.priority ASC, t.score DESC
             LIMIT $limit
         """.trimIndent()
@@ -156,6 +199,30 @@ class YomitanDictionaryStore private constructor(context: Context) :
         return entries
     }
 
+    fun getBestFrequency(term: String, reading: String = ""): FrequencyInfo? {
+        if (term.isBlank()) return null
+        val sql = """
+            SELECT f.rank, f.display, d.title, f.reading
+            FROM frequencies f
+            INNER JOIN dictionaries d ON d.id = f.dict_id
+            WHERE d.enabled = 1 AND f.term = ? AND f.rank > 0
+            ORDER BY
+                CASE WHEN ? != '' AND f.reading = ? THEN 0 WHEN f.reading = '' THEN 1 ELSE 2 END,
+                f.rank ASC
+            LIMIT 1
+        """.trimIndent()
+        readableDatabase.rawQuery(sql, arrayOf(term, reading, reading)).use { c ->
+            if (c.moveToFirst()) {
+                return FrequencyInfo(
+                    rank = c.getInt(0),
+                    display = c.getString(1),
+                    dictionaryTitle = c.getString(2),
+                )
+            }
+        }
+        return null
+    }
+
     fun importYomitanZip(
         context: Context,
         uri: Uri,
@@ -165,7 +232,8 @@ class YomitanDictionaryStore private constructor(context: Context) :
         var revision = "1"
         val db = writableDatabase
         val priority = listDictionaries().size
-        var inserted = 0
+        var insertedTerms = 0
+        var insertedFreqs = 0
         var bankCount = 0
         var dictId = -1L
 
@@ -177,10 +245,14 @@ class YomitanDictionaryStore private constructor(context: Context) :
                 put("term_count", 0)
                 put("enabled", 1)
                 put("priority", priority)
+                put("is_frequency", 0)
             }
             dictId = db.insertOrThrow("dictionaries", null, dictValues)
-            val stmt = db.compileStatement(
+            val termStmt = db.compileStatement(
                 "INSERT INTO terms(dict_id, term, reading, tags, score, glossary) VALUES (?, ?, ?, ?, ?, ?)"
+            )
+            val freqStmt = db.compileStatement(
+                "INSERT INTO frequencies(dict_id, term, reading, rank, display) VALUES (?, ?, ?, ?, ?)"
             )
 
             context.contentResolver.openInputStream(uri)?.use { raw ->
@@ -188,16 +260,24 @@ class YomitanDictionaryStore private constructor(context: Context) :
                     var entry = zis.nextEntry
                     while (entry != null) {
                         val name = entry.name.substringAfterLast('/')
-                        if (name == "index.json") {
-                            val text = zis.readBytes().toString(Charsets.UTF_8)
-                            val obj = Mapper.json.parseToJsonElement(text).jsonObject
-                            title = obj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: title
-                            revision = obj["revision"]?.jsonPrimitive?.contentOrNull ?: revision
-                            onProgress("Importing $title…")
-                        } else if (name.startsWith("term_bank_") && name.endsWith(".json")) {
-                            bankCount++
-                            onProgress("Importing $title (bank $bankCount, $inserted terms)…")
-                            inserted += streamTermBank(zis, dictId, stmt)
+                        when {
+                            name == "index.json" -> {
+                                val text = zis.readBytes().toString(Charsets.UTF_8)
+                                val obj = Mapper.json.parseToJsonElement(text).jsonObject
+                                title = obj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: title
+                                revision = obj["revision"]?.jsonPrimitive?.contentOrNull ?: revision
+                                onProgress("Importing $title…")
+                            }
+                            name.startsWith("term_bank_") && name.endsWith(".json") -> {
+                                bankCount++
+                                onProgress("Importing $title (bank $bankCount, $insertedTerms terms)…")
+                                insertedTerms += streamTermBank(zis, dictId, termStmt)
+                            }
+                            name.startsWith("term_meta_bank_") && name.endsWith(".json") -> {
+                                bankCount++
+                                onProgress("Importing $title (freq bank $bankCount, $insertedFreqs entries)…")
+                                insertedFreqs += streamFrequencyBank(zis, dictId, freqStmt)
+                            }
                         }
                         zis.closeEntry()
                         entry = zis.nextEntry
@@ -205,30 +285,34 @@ class YomitanDictionaryStore private constructor(context: Context) :
                 }
             } ?: error("Could not open dictionary file")
 
-            require(bankCount > 0) { "No term_bank_*.json files found in ZIP" }
+            require(bankCount > 0) { "No term_bank_*.json or term_meta_bank_*.json files found in ZIP" }
 
+            val isFreq = insertedTerms == 0 && insertedFreqs > 0
+            val totalCount = if (isFreq) insertedFreqs else insertedTerms
             val update = ContentValues().apply {
                 put("title", title)
                 put("revision", revision)
-                put("term_count", inserted)
+                put("term_count", totalCount)
+                put("is_frequency", if (isFreq) 1 else 0)
             }
             db.update("dictionaries", update, "id = ?", arrayOf(dictId.toString()))
             db.setTransactionSuccessful()
+
+            return InstalledDictionary(
+                id = dictId,
+                title = title,
+                revision = revision,
+                termCount = totalCount,
+                enabled = true,
+                priority = priority,
+                isFrequency = isFreq,
+            )
         } catch (e: Exception) {
             Logger.log("YomitanDictionaryStore: import failed: ${e.message}")
             throw e
         } finally {
             db.endTransaction()
         }
-
-        return InstalledDictionary(
-            id = dictId,
-            title = title,
-            revision = revision,
-            termCount = inserted,
-            enabled = true,
-            priority = priority,
-        )
     }
 
     private fun streamTermBank(
@@ -259,7 +343,7 @@ class YomitanDictionaryStore private constructor(context: Context) :
                     0 -> term = readStringOrEmpty(reader).trim()
                     1 -> reading = readStringOrEmpty(reader).trim()
                     2 -> tags = readStringOrEmpty(reader).trim()
-                    3 -> reader.skipValue() // rules
+                    3 -> reader.skipValue()
                     4 -> score = readLongOrZero(reader)
                     5 -> readGlossaries(reader, glossaries)
                     else -> reader.skipValue()
@@ -282,6 +366,110 @@ class YomitanDictionaryStore private constructor(context: Context) :
         }
         reader.endArray()
         return count
+    }
+
+    /**
+     * Streams Yomitan term_meta_bank_*.json frequency rows:
+     * ["言葉", "freq", 1234] or ["言葉", "freq", {"reading":"ことば","frequency":{"value":1234,"displayValue":"1234"}}]
+     */
+    private fun streamFrequencyBank(
+        zis: ZipInputStream,
+        dictId: Long,
+        stmt: SQLiteStatement,
+    ): Int {
+        var count = 0
+        val reader = JsonReader(InputStreamReader(NonClosingInputStream(zis), Charsets.UTF_8))
+        reader.isLenient = true
+        if (reader.peek() != JsonToken.BEGIN_ARRAY) return 0
+        reader.beginArray()
+        while (reader.hasNext()) {
+            if (reader.peek() != JsonToken.BEGIN_ARRAY) {
+                reader.skipValue()
+                continue
+            }
+            reader.beginArray()
+            var col = 0
+            var term = ""
+            var mode = ""
+            var reading = ""
+            var rank = -1
+            var display = ""
+
+            while (reader.hasNext()) {
+                when (col) {
+                    0 -> term = readStringOrEmpty(reader).trim()
+                    1 -> mode = readStringOrEmpty(reader).trim()
+                    2 -> {
+                        if (mode == "freq") {
+                            val parsed = readFreqData(reader)
+                            reading = parsed.first
+                            rank = parsed.second
+                            display = parsed.third
+                        } else {
+                            reader.skipValue()
+                        }
+                    }
+                    else -> reader.skipValue()
+                }
+                col++
+            }
+            reader.endArray()
+
+            if (mode == "freq" && term.isNotEmpty() && rank > 0) {
+                stmt.clearBindings()
+                stmt.bindLong(1, dictId)
+                stmt.bindString(2, term)
+                stmt.bindString(3, reading)
+                stmt.bindLong(4, rank.toLong())
+                stmt.bindString(5, display.ifBlank { rank.toString() })
+                stmt.executeInsert()
+                count++
+            }
+        }
+        reader.endArray()
+        return count
+    }
+
+    private fun readFreqData(reader: JsonReader): Triple<String, Int, String> {
+        return when (reader.peek()) {
+            JsonToken.NUMBER -> {
+                val r = readLongOrZero(reader).toInt()
+                Triple("", r, r.toString())
+            }
+            JsonToken.STRING -> {
+                val s = reader.nextString().trim()
+                val r = Regex("""\d+""").find(s)?.value?.toIntOrNull() ?: -1
+                Triple("", r, s)
+            }
+            JsonToken.BEGIN_OBJECT -> {
+                reader.beginObject()
+                var reading = ""
+                var rank = -1
+                var display = ""
+                while (reader.hasNext()) {
+                    when (reader.nextName()) {
+                        "reading" -> reading = readStringOrEmpty(reader).trim()
+                        "value" -> rank = readLongOrZero(reader).toInt()
+                        "displayValue" -> display = readStringOrEmpty(reader).trim()
+                        "frequency" -> {
+                            val inner = readFreqData(reader)
+                            if (inner.second > 0) rank = inner.second
+                            if (inner.third.isNotBlank()) display = inner.third
+                        }
+                        else -> reader.skipValue()
+                    }
+                }
+                reader.endObject()
+                if (rank <= 0 && display.isNotBlank()) {
+                    rank = Regex("""\d+""").find(display)?.value?.toIntOrNull() ?: -1
+                }
+                Triple(reading, rank, display)
+            }
+            else -> {
+                reader.skipValue()
+                Triple("", -1, "")
+            }
+        }
     }
 
     private fun readStringOrEmpty(reader: JsonReader): String = when (reader.peek()) {
@@ -336,12 +524,12 @@ class YomitanDictionaryStore private constructor(context: Context) :
             JsonToken.STRING -> {
                 val s = reader.nextString().trim()
                 if (s.isNotEmpty()) {
-                    if (sb.isNotEmpty()) sb.append(' ')
+                    if (sb.isNotEmpty() && sb.last() != '\n' && sb.last() != '(') sb.append(' ')
                     sb.append(s)
                 }
             }
             JsonToken.NUMBER -> {
-                if (sb.isNotEmpty()) sb.append(' ')
+                if (sb.isNotEmpty() && sb.last() != '\n') sb.append(' ')
                 sb.append(reader.nextString())
             }
             JsonToken.BEGIN_ARRAY -> {
@@ -355,6 +543,7 @@ class YomitanDictionaryStore private constructor(context: Context) :
                 reader.beginObject()
                 var skip = false
                 var tagName: String? = null
+                var dataContent: String? = null
                 val localSb = StringBuilder()
                 while (reader.hasNext()) {
                     val key = reader.nextName()
@@ -370,8 +559,11 @@ class YomitanDictionaryStore private constructor(context: Context) :
                                 while (reader.hasNext()) {
                                     val dk = reader.nextName()
                                     val dv = readStringOrEmpty(reader)
-                                    if (dk == "content" && (dv == "attribution" || dv == "formsTable" || dv == "backlink")) {
-                                        skip = true
+                                    if (dk == "content") {
+                                        dataContent = dv
+                                        if (dv == "attribution" || dv == "formsTable" || dv == "backlink") {
+                                            skip = true
+                                        }
                                     }
                                 }
                                 reader.endObject()
@@ -385,11 +577,19 @@ class YomitanDictionaryStore private constructor(context: Context) :
                 }
                 reader.endObject()
                 if (!skip && localSb.isNotEmpty()) {
-                    when (tagName) {
-                        "rt" -> sb.append('(').append(localSb).append(')')
-                        "li" -> {
-                            if (sb.isNotEmpty()) sb.append("\n• ")
-                            sb.append(localSb)
+                    when {
+                        tagName == "rt" -> sb.append('(').append(localSb).append(')')
+                        dataContent == "example-sentence-a" -> {
+                            if (sb.isNotEmpty()) sb.append('\n')
+                            sb.append("EX_JP:").append(localSb)
+                        }
+                        dataContent == "example-sentence-b" -> {
+                            if (sb.isNotEmpty()) sb.append('\n')
+                            sb.append("EX_EN:").append(localSb)
+                        }
+                        tagName == "li" -> {
+                            if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
+                            sb.append("• ").append(localSb)
                         }
                         else -> {
                             if (sb.isNotEmpty() && sb.last() != '\n' && sb.last() != '(') sb.append(' ')
@@ -410,7 +610,7 @@ class YomitanDictionaryStore private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "immersion_dictionaries.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val GLOSS_SEP = "\u001F"
 
         @Volatile

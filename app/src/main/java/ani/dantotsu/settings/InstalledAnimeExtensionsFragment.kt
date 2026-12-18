@@ -26,6 +26,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import ani.dantotsu.R
 import ani.dantotsu.immersion.ExtensionHealthTester
+import ani.dantotsu.immersion.VerifiedExtensionsSheet
 import ani.dantotsu.connections.crashlytics.CrashlyticsInterface
 import ani.dantotsu.others.LanguageMapper.Companion.getLanguageName
 import ani.dantotsu.parsers.AnimeSources
@@ -126,6 +127,9 @@ class InstalledAnimeExtensionsFragment : BaseInstalledExtensionsFragment(), Sear
                 }
                 binding.setTestAll(extensions.isNotEmpty()) {
                     ExtensionHealthTester.testAllAnime(animeExtensionManager.installedExtensionsFlow.value, force = true)
+                }
+                binding.setVerifiedSources {
+                    VerifiedExtensionsSheet().show(parentFragmentManager, "VerifiedExtensionsSheet")
                 }
                 if (PrefManager.getVal<Boolean>(PrefName.ImmersionExtensionAutoTest) && extensions.isNotEmpty()) {
                     ExtensionHealthTester.testAllAnime(extensions, force = false)

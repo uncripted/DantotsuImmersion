@@ -1844,4 +1844,19 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="immersion_tsv_copied">Copied %1$d card(s) as Anki TSV</string>
     <string name="immersion_auto_mine_on">Hands-free auto-mining enabled</string>
     <string name="immersion_auto_mine_off">Hands-free auto-mining paused</string>
+    <string name="immersion_popup_style">Dictionary popup style</string>
+    <string name="immersion_popup_style_desc">Choose between compact Yomitan floating popup or full bottom sheet</string>
+    <string name="immersion_popup_compact">Compact popup (Yomitan)</string>
+    <string name="immersion_popup_full">Full bottom sheet</string>
+    <string name="immersion_pause_on_lookup">Pause video on lookup</string>
+    <string name="immersion_pause_on_lookup_desc">Automatically pause playback when tapping a subtitle word</string>
+    <string name="immersion_anki_field_mapping">Anki card field mapping</string>
+    <string name="immersion_anki_field_mapping_desc">Customize Kiku / note type fields and static custom fields like IsCloze</string>
+    <string name="immersion_auto_mine_max_unknowns">Max unknown words per sentence</string>
+    <string name="immersion_auto_mine_max_unknowns_desc">Mine sentences containing up to this many unknown words together</string>
+    <string name="immersion_auto_mine_max_freq">Auto-mine rarity threshold</string>
+    <string name="immersion_auto_mine_max_freq_desc">Skip ultra-niche words rarer than this frequency rank</string>
+    <string name="immersion_verified_sources">Verified sources</string>
+    <string name="immersion_verified_sources_desc">Quick-install curated working extensions from your configured repos</string>
+    <string name="immersion_verified_sources_empty">Add an anime or manga extension repo first, or run Test all on installed extensions.</string>
 </resources>

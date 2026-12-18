@@ -1,0 +1,60 @@
+name: Build & Publish Immersion Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: v1-release-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            v1-release-gradle-
+
+      - name: Build Debug APKs
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleGoogleDebug --no-daemon
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "DantotsuImmersion ${{ github.ref_name }}"
+          generate_release_notes: true
+          body: |
+            ## DantotsuImmersion ${{ github.ref_name }}
+            Japanese language immersion fork of Dantotsu integrating Chimahon-style immersion tools, Jimaku auto-subtitles, SeAnime-style extension health checking, and asbplayer-style Anki annotations & auto-mining.
+
+            ### Highlights
+            - **Jimaku API**: Auto-fetches Japanese subtitles by AniList ID / title + episode with Jimaku picker tab.
+            - **Direct Clickable Subtitles & Two Popup Modes**: Compact Yomitan floating popup or Full bottom sheet with Jidoujisho-style tags, frequency badges, numbered senses, and highlighted example sentences.
+            - **Streaming Yomitan Definition & Frequency Dictionaries**: Imports `term_bank_*.json` and `term_meta_bank_*.json` (JPDB, Innocent, etc.) with low RAM footprint.
+            - **Seamless Manga Auto-OCR**: On-device Japanese OCR with 1-tap lookup and edge accidental-click protection.
+            - **SeAnime-Style Extension Health Auto-Tester & Verified Sources**: Live Working / Cloudflare / Broken probes + 1-tap Verified Sources quick-install.
+            - **asbplayer-Style Known-Word Annotations & Smart Context-Buffered Auto-Miner**: Conjugation/lemma matching, filler filtering, frequency rarity cap, prior/next sentence context buffering, Gemini 2.5 Flash translations, and customizable Anki / Kiku field mapping (including custom static fields like `IsCloze`).
+          files: |
+            app/build/outputs/apk/google/debug/app-google-arm64-v8a-debug.apk
+            app/build/outputs/apk/google/debug/app-google-universal-debug.apk
+            app/build/outputs/apk/google/debug/app-google-x86_64-debug.apk
