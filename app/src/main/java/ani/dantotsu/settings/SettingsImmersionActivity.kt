@@ -128,6 +128,7 @@ object ImmersionScreen : SettingsScreen(
                 icon = R.drawable.ic_round_auto_awesome_24,
                 labels = { ctx -> ocrEngineLabels(ctx) },
                 enabled = { PrefManager.getVal(PrefName.ImmersionSubtitleOcrEnabled) },
+                refresh = true,
             ),
             actionRow(
                 id = "immersion_dictionaries",
@@ -162,6 +163,7 @@ object ImmersionScreen : SettingsScreen(
                 icon = R.drawable.ic_round_auto_awesome_24,
                 labels = { ctx -> ocrEngineLabels(ctx) },
                 enabled = { PrefManager.getVal(PrefName.ImmersionMangaAutoOcr) },
+                refresh = true,
             ),
             switchRow(
                 key = PrefName.ImmersionMangaSingleTapLookup,
