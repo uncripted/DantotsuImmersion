@@ -11,9 +11,8 @@ Fork of [itsmechinmoy/Dantotsu](https://github.com/itsmechinmoy/Dantotsu) integr
 
 ### Phase 1 — Fork Setup & Immersion UI Shell (Current)
 - [x] Fork & clone `uncripted/DantotsuImmersion`
-- [ ] Verify baseline Android Kotlin build
-- [ ] Add dedicated **Immersion** settings screen & preferences (`PrefName`) in Dantotsu's Settings
-- [ ] Add immersion entry points in the anime player & manga reader UI (non-intrusive, clean labels)
+- [x] Add dedicated **Immersion** settings screen & preferences (`PrefName`) in Dantotsu's Settings
+- [ ] Verify APK build via GitHub Actions (`beta.yml`)
 - [ ] **Review Checkpoint #1**
 
 ### Phase 2 — Core Japanese Immersion (Chimahon Port + Jimaku)

@@ -221,6 +221,9 @@
             android:name=".settings.SettingsAnimeActivity"
             android:parentActivityName=".MainActivity" />
         <activity
+            android:name=".settings.SettingsImmersionActivity"
+            android:parentActivityName=".MainActivity" />
+        <activity
             android:name=".settings.SettingsCommonActivity"
             android:parentActivityName=".MainActivity" />
         <activity

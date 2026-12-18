@@ -380,4 +380,20 @@ enum class PrefName(val data: Pref) {
     TorrentBatterySaving(Pref(Location.Player, Boolean::class, false)),
     TorrentPort(Pref(Location.Player, Int::class, 0)),
     TorrentDisableUtp(Pref(Location.Player, Boolean::class, false)),
+
+    // Language Immersion
+    ImmersionJimakuEnabled(Pref(Location.General, Boolean::class, true)),
+    ImmersionJimakuApiKey(Pref(Location.General, String::class, "")),
+    ImmersionSubtitleLookupEnabled(Pref(Location.Player, Boolean::class, true)),
+    ImmersionSubtitleOcrEnabled(Pref(Location.Player, Boolean::class, false)),
+    ImmersionMangaAutoOcr(Pref(Location.General, Boolean::class, true)),
+    ImmersionMangaSingleTapLookup(Pref(Location.General, Boolean::class, true)),
+    ImmersionMangaAccidentalClickGuard(Pref(Location.General, Boolean::class, true)),
+    ImmersionAnkiDeck(Pref(Location.General, String::class, "")),
+    ImmersionAnkiModel(Pref(Location.General, String::class, "")),
+    ImmersionGeminiApiKey(Pref(Location.General, String::class, "")),
+    ImmersionGeminiTranslateOnMine(Pref(Location.General, Boolean::class, true)),
+    ImmersionAnnotationsEnabled(Pref(Location.Player, Boolean::class, false)),
+    ImmersionAutoMineEnabled(Pref(Location.Player, Boolean::class, false)),
+    ImmersionExtensionAutoTest(Pref(Location.General, Boolean::class, true)),
 }

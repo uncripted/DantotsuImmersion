@@ -1762,4 +1762,52 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="tv_sign_in_steps">1. On your phone, scan this code with the camera, or open Dantotsu, Settings, Common, TV remote and type the address below.\n2. Check that both show the same code and allow it.\n3. On the phone, tap Send sign-ins to the TV.</string>
     <string name="tv_sign_in_address">Address: %1$s</string>
     <string name="tv_sign_in_offline">Connect the TV to the same network as your phone to sign in this way.</string>
+
+    <!-- Language Immersion -->
+    <string name="immersion">Immersion</string>
+    <string name="immersion_desc">Japanese subtitles, OCR lookup, Anki mining &amp; extension health</string>
+    <string name="immersion_section_subtitles">Subtitles &amp; Jimaku</string>
+    <string name="immersion_jimaku_enabled">Auto-fetch Japanese subtitles (Jimaku)</string>
+    <string name="immersion_jimaku_enabled_desc">Automatically search Jimaku using the current anime title and episode</string>
+    <string name="immersion_jimaku_api_key">Jimaku API key</string>
+    <string name="immersion_jimaku_api_key_desc">Required to fetch Japanese subtitles from jimaku.cc</string>
+    <string name="immersion_subtitle_lookup">Tap-to-lookup subtitles</string>
+    <string name="immersion_subtitle_lookup_desc">Tap any word in Japanese subtitles to view dictionary definitions</string>
+    <string name="immersion_subtitle_ocr">Subtitle OCR fallback</string>
+    <string name="immersion_subtitle_ocr_desc">Extract text from image-based or hardcoded subtitles for lookup</string>
+    <string name="immersion_dictionaries">Dictionaries (Yomitan)</string>
+    <string name="immersion_dictionaries_desc">Manage imported Japanese dictionaries for offline lookup</string>
+    <string name="immersion_dictionaries_coming_soon">Dictionary import will be enabled in Phase 2</string>
+
+    <string name="immersion_section_manga">Manga Reader Immersion</string>
+    <string name="immersion_manga_auto_ocr">Automatic text detection</string>
+    <string name="immersion_manga_auto_ocr_desc">Detect manga text boxes automatically without drawing a box manually</string>
+    <string name="immersion_manga_single_tap">Single-tap word lookup</string>
+    <string name="immersion_manga_single_tap_desc">Show definitions immediately on tap instead of multi-step menus</string>
+    <string name="immersion_manga_click_guard">Accidental-click protection</string>
+    <string name="immersion_manga_click_guard_desc">Ignore brief edge taps and swipes when turning pages</string>
+
+    <string name="immersion_section_anki">Anki &amp; Mining</string>
+    <string name="immersion_anki_deck">Anki deck</string>
+    <string name="immersion_anki_deck_desc">Target deck for mined cards and known-word sync</string>
+    <string name="immersion_anki_model">Anki note type</string>
+    <string name="immersion_anki_model_desc">Note model used when creating flashcards</string>
+    <string name="immersion_gemini_api_key">Gemini API key</string>
+    <string name="immersion_gemini_api_key_desc">Used to translate mined sentences automatically</string>
+    <string name="immersion_gemini_translate">Translate sentences with Gemini</string>
+    <string name="immersion_gemini_translate_desc">Attach a natural sentence translation when mining a card</string>
+    <string name="immersion_annotations">Known-word subtitle annotations</string>
+    <string name="immersion_annotations_desc">Highlight subtitles based on word familiarity from your Anki deck</string>
+    <string name="immersion_auto_mine">Hands-free auto-mining</string>
+    <string name="immersion_auto_mine_desc">Automatically mine unknown words with clip, screenshot and translation</string>
+
+    <string name="immersion_section_extensions">Extension Health</string>
+    <string name="immersion_extension_auto_test">Auto-test installed extensions</string>
+    <string name="immersion_extension_auto_test_desc">Verify whether installed sources can scrape and play media</string>
+
+    <string name="immersion_not_set">Not set</string>
+    <string name="immersion_configured">Configured</string>
+    <string name="immersion_save">Save</string>
+    <string name="immersion_cancel">Cancel</string>
+    <string name="immersion_saved">Saved</string>
 </resources>
