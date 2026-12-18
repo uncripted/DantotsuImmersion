@@ -86,11 +86,12 @@ object ImmersionOcrHelper {
         bitmap: Bitmap,
         filterFurigana: Boolean = true,
         forceVertical: Boolean? = null,
+        singleBubble: Boolean = false,
     ): List<MangaOcrBubble> = suspendCancellableCoroutine { cont ->
         val image = InputImage.fromBitmap(bitmap, 0)
         recognizer.process(image)
             .addOnSuccessListener { visionText ->
-                val bubbles = buildLayoutAwareBubbles(visionText, filterFurigana, forceVertical)
+                val bubbles = buildLayoutAwareBubbles(visionText, filterFurigana, forceVertical, singleBubble)
                 if (cont.isActive) cont.resume(bubbles)
             }
             .addOnFailureListener {
@@ -153,11 +154,10 @@ object ImmersionOcrHelper {
             // Option 1: Gentle 2x upscale + mild contrast cleanup + ML Kit (preserving bubble orientation) + furigana kanji fix
             val enhanced = buildEnhancedOcrCrop(rawCrop, minShortSide = 360, maxLongSide = 1200, contrast = 1.10f, grayscale = false)
             try {
-                val cropBubbles = recognizeMangaPage(enhanced, filterFurigana, forceVertical = bubble.isVertical)
-                val cropText = cropBubbles
-                    .sortedByDescending { it.mainText.length }
-                    .joinToString("") { it.mainText }
-                    .trim()
+                val cropBubbles = recognizeMangaPage(
+                    enhanced, filterFurigana, forceVertical = bubble.isVertical, singleBubble = true,
+                )
+                val cropText = cropBubbles.joinToString("") { it.mainText }.trim()
                 val combinedFurigana = (bubble.furigana.map { it.reading } +
                     cropBubbles.flatMap { b -> b.furigana.map { it.reading } }).distinct()
 
@@ -383,6 +383,7 @@ object ImmersionOcrHelper {
         visionText: Text,
         filterFurigana: Boolean,
         forceVertical: Boolean? = null,
+        singleBubble: Boolean = false,
     ): List<MangaOcrBubble> {
         val rawLines = mutableListOf<RawLine>()
         for (block in visionText.textBlocks) {
@@ -397,7 +398,9 @@ object ImmersionOcrHelper {
         }
         if (rawLines.isEmpty()) return emptyList()
 
-        val clusters = clusterLinesIntoBubbles(rawLines)
+        // A tapped-bubble crop holds one bubble: keep all its columns together so they are read
+        // in order, instead of splitting them into clusters and joining those by length.
+        val clusters = if (singleBubble) listOf(rawLines) else clusterLinesIntoBubbles(rawLines)
         return clusters.mapNotNull { cluster ->
             assembleBubble(cluster, filterFurigana, forceVertical)
         }
@@ -546,21 +549,12 @@ object ImmersionOcrHelper {
             furiganaLines = emptyList()
         }
 
-        // Order lines by manga reading order:
+        // Order text by manga reading order:
         // - Vertical (縦書き): columns Right-to-Left, glyphs Top-to-Bottom
         // - Horizontal (横書き): lines Top-to-Bottom, glyphs Left-to-Right
-        val orderedMain = if (isVertical) {
-            mainLines.sortedWith(
-                compareByDescending<RawLine> { it.rect.centerX() }
-                    .thenBy { it.rect.top }
-            )
-        } else {
-            mainLines.sortedWith(
-                compareBy<RawLine> { it.rect.centerY() }
-                    .thenBy { it.rect.left }
-            )
-        }
-
+        // ML Kit often splits one column into several line fragments (for example at small kana
+        // like ゃ, which sit off-centre), so fragments are first merged into columns/rows by overlap.
+        // Sorting raw fragments by their centre instead scrambles text (なっちゃう -> にゃう…なっち).
         val textBuilder = StringBuilder()
         val charBoxes = mutableListOf<OcrCharBox>()
         var unionLeft = Int.MAX_VALUE
@@ -568,11 +562,11 @@ object ImmersionOcrHelper {
         var unionRight = Int.MIN_VALUE
         var unionBottom = Int.MIN_VALUE
 
-        for (line in orderedMain) {
+        for (track in groupIntoReadingTracks(mainLines, isVertical)) {
             val orderedGlyphs = if (isVertical) {
-                line.glyphs.sortedBy { it.rect.centerY() }
+                track.sortedBy { it.rect.centerY() }
             } else {
-                line.glyphs.sortedBy { it.rect.centerX() }
+                track.sortedBy { it.rect.centerX() }
             }
             for (g in orderedGlyphs) {
                 val idx = textBuilder.length
@@ -618,6 +612,40 @@ object ImmersionOcrHelper {
             charBoxes = charBoxes,
             furigana = furiganaSpans,
         )
+    }
+
+    /**
+     * Merges line fragments that share a column (vertical) or row (horizontal) and returns the
+     * glyphs of each, in reading order: columns right-to-left, rows top-to-bottom.
+     */
+    private fun groupIntoReadingTracks(lines: List<RawLine>, isVertical: Boolean): List<List<RawGlyph>> {
+        class Track(var start: Int, var end: Int, val glyphs: MutableList<RawGlyph>)
+
+        fun span(r: Rect) = if (isVertical) r.left to r.right else r.top to r.bottom
+        val tracks = mutableListOf<Track>()
+        val sorted = if (isVertical) {
+            lines.sortedByDescending { it.rect.width() }
+        } else {
+            lines.sortedByDescending { it.rect.height() }
+        }
+        for (line in sorted) {
+            val (s, e) = span(line.rect)
+            val thickness = (e - s).coerceAtLeast(1)
+            val host = tracks.maxByOrNull { t -> min(e, t.end) - max(s, t.start) }
+            val overlap = host?.let { min(e, it.end) - max(s, it.start) } ?: 0
+            if (host != null && overlap >= min(thickness, host.end - host.start) * 0.5f) {
+                host.start = min(host.start, s)
+                host.end = max(host.end, e)
+                host.glyphs.addAll(line.glyphs)
+            } else {
+                tracks.add(Track(s, e, line.glyphs.toMutableList()))
+            }
+        }
+        return if (isVertical) {
+            tracks.sortedByDescending { it.start + it.end }.map { it.glyphs }
+        } else {
+            tracks.sortedBy { it.start + it.end }.map { it.glyphs }
+        }
     }
 
     private fun detectVerticalLayout(lines: List<RawLine>): Boolean {
