@@ -35,6 +35,13 @@ object AboutScreen : SettingsScreen("about", R.string.about, R.drawable.ic_round
                 onClick = { host, _ -> host.activity.startActivity(Intent(host.activity, FAQActivity::class.java)) }),
             switchRow(PrefName.CheckUpdate, R.string.check_app_updates, R.string.check_app_updates_desc,
                 R.drawable.ic_round_new_releases_24, visible = notFdroid),
+            actionRow("check_update_now", R.string.check_for_updates_now, R.string.check_for_updates_now_desc,
+                R.drawable.ic_download_24, visible = notFdroid,
+                onClick = { host, _ ->
+                    CoroutineScope(Dispatchers.IO).launch {
+                        ani.dantotsu.others.AppUpdater.check(host.activity, true)
+                    }
+                }),
             actionRow("devs", R.string.devs, R.string.devs_desc, R.drawable.ic_round_accessible_forward_24,
                 onClick = { host, _ -> DevelopersDialogFragment().show(host.activity.supportFragmentManager, "dialog") }),
             actionRow("forks", R.string.forks, R.string.forks_desc, R.drawable.ic_round_restaurant_24,

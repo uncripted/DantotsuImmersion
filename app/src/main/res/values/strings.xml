@@ -1916,4 +1916,6 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="immersion_nyaa_open_downloads_desc">Track active Nyaa downloads, pin favorites, or open cached chapters</string>
     <string name="immersion_nyaa_clear_cache">Clear unpinned Nyaa cache</string>
     <string name="immersion_nyaa_clear_cache_desc">Delete unpinned cached Nyaa chapters and orphaned torrent pieces now</string>
+    <string name="check_for_updates_now">Check for updates now</string>
+    <string name="check_for_updates_now_desc">Download and install the latest DantotsuImmersion release</string>
 </resources>

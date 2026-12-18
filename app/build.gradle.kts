@@ -12,6 +12,7 @@ if (gradle.startParameter.taskNames.any { it.contains("google", true) }) {
 }
 
 val baseVersion = "3.2.2"
+val immersionRelease = 6
 
 fun computeGitCommitHash(): String {
     val envHash = System.getenv("COMMIT_HASH")
@@ -53,12 +54,13 @@ android {
         minSdk = 26
         targetSdk = 36
 
-        versionName = if (gitCommitHash.isNotEmpty()) "$baseVersion+$gitCommitHash" else baseVersion
+        val releaseName = "$baseVersion-immersion.$immersionRelease"
+        versionName = if (gitCommitHash.isNotEmpty()) "$releaseName+$gitCommitHash" else releaseName
         versionCode = baseVersion.split(".")
             //noinspection WrongGradleMethod
             .map { it.toInt() * 100 }
             .joinToString("")
-            .toInt()
+            .toInt() + immersionRelease
 
         signingConfig = signingConfigs.getByName("debug")
     }

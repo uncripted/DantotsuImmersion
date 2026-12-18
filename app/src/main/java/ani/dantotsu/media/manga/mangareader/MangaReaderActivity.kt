@@ -1644,18 +1644,101 @@ class MangaReaderActivity : AppCompatActivity() {
         return out
     }
 
-    private fun findTappedPageImageView(rawX: Float, rawY: Float): Triple<SubsamplingScaleImageView, Float, Float>? {
+    private fun isReaderZoomedIn(): Boolean {
+        if (binding.mangaReaderRecyclerContainer.visibility == View.VISIBLE &&
+            binding.mangaReaderRecyclerContainer.controller.state.zoom > 1.05f
+        ) {
+            return true
+        }
+        if (imageAdapter?.isZoomed() == true) return true
+        for (iv in collectVisiblePageImageViews()) {
+            var p = iv.parent
+            while (p is View) {
+                if (p is GestureFrameLayout && p.controller.state.zoom > 1.05f) return true
+                p = p.parent
+            }
+        }
+        return false
+    }
+
+    /**
+     * Maps a screen-space tap `(rawX, rawY)` into `iv`'s unzoomed local view coordinates,
+     * properly inverting any ancestor [GestureFrameLayout] zoom/pan/rotation canvas matrix
+     * (used by both continuous scroll mode and paged mode).
+     */
+    private fun mapScreenPointToImageView(
+        iv: SubsamplingScaleImageView,
+        rawX: Float,
+        rawY: Float,
+    ): Pair<Float, Float>? {
+        if (iv.width <= 0 || iv.height <= 0) return null
+
+        // Collect all GestureFrameLayout ancestors in outer -> inner order.
+        val gestureAncestors = mutableListOf<GestureFrameLayout>()
+        var cursor: android.view.ViewParent? = iv.parent
+        while (cursor is View) {
+            if (cursor is GestureFrameLayout) {
+                gestureAncestors.add(cursor)
+            }
+            cursor = cursor.parent
+        }
+        gestureAncestors.reverse()
+
         val loc = IntArray(2)
+        if (gestureAncestors.isEmpty()) {
+            iv.getLocationOnScreen(loc)
+            val lx = rawX - loc[0]
+            val ly = rawY - loc[1]
+            return if (lx in 0f..iv.width.toFloat() && ly in 0f..iv.height.toFloat()) lx to ly else null
+        }
+
+        // Start in the outermost GestureFrameLayout's screen-aligned local space.
+        val outermost = gestureAncestors.first()
+        outermost.getLocationOnScreen(loc)
+        val pt = floatArrayOf(rawX - loc[0].toFloat(), rawY - loc[1].toFloat())
+
+        val mat = android.graphics.Matrix()
+        val inv = android.graphics.Matrix()
+
+        for (i in gestureAncestors.indices) {
+            val gfl = gestureAncestors[i]
+            pt[0] -= gfl.paddingLeft.toFloat()
+            pt[1] -= gfl.paddingTop.toFloat()
+
+            gfl.controller.state.get(mat)
+            if (mat.invert(inv)) {
+                inv.mapPoints(pt)
+            }
+
+            // Advance from gfl's child space into the next child target's local layout space.
+            val nextTarget: View = if (i + 1 < gestureAncestors.size) gestureAncestors[i + 1] else iv
+            var offX = 0f
+            var offY = 0f
+            var v: View? = nextTarget
+            while (v != null && v !== gfl) {
+                val parentView = v.parent as? View
+                offX += v.left - (parentView?.scrollX ?: 0) + v.translationX
+                offY += v.top - (parentView?.scrollY ?: 0) + v.translationY
+                v = parentView
+            }
+            pt[0] -= offX
+            pt[1] -= offY
+        }
+
+        val lx = pt[0]
+        val ly = pt[1]
+        return if (lx in 0f..iv.width.toFloat() && ly in 0f..iv.height.toFloat()) {
+            lx to ly
+        } else {
+            null
+        }
+    }
+
+    private fun findTappedPageImageView(rawX: Float, rawY: Float): Triple<SubsamplingScaleImageView, Float, Float>? {
         for (iv in collectVisiblePageImageViews()) {
             if (!iv.isReady) continue
-            iv.getLocationOnScreen(loc)
-            val left = loc[0].toFloat()
-            val top = loc[1].toFloat()
-            val right = left + iv.width
-            val bottom = top + iv.height
-            if (rawX in left..right && rawY in top..bottom) {
-                return Triple(iv, rawX - left, rawY - top)
-            }
+            val mapped = mapScreenPointToImageView(iv, rawX, rawY) ?: continue
+            return Triple(iv, mapped.first, mapped.second)
         }
         return null
     }
@@ -1680,8 +1763,10 @@ class MangaReaderActivity : AppCompatActivity() {
         val viewH = root.height.toFloat()
         if (viewW <= 0f || viewH <= 0f) return false
 
-        // In paged mode with accidental-click guard on, reserve outer 16% edges for page turns.
+        // In paged mode with accidental-click guard on, reserve outer 16% edges for page turns
+        // ONLY when not zoomed in — when zoomed in, allow tapping bubbles anywhere on screen.
         if (defaultSettings.layout == PAGED &&
+            !isReaderZoomedIn() &&
             PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAccidentalClickGuard)
         ) {
             val relX = event.rawX / viewW

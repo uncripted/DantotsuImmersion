@@ -178,10 +178,10 @@ object AppUpdater {
 
         val request = DownloadManager.Request(Uri.parse(url))
             .setMimeType("application/vnd.android.package-archive")
-            .setTitle("Downloading Dantotsu $version")
+            .setTitle("Downloading DantotsuImmersion $version")
             .setDestinationInExternalPublicDir(
                 Environment.DIRECTORY_DOWNLOADS,
-                "Dantotsu $version.apk"
+                "DantotsuImmersion-$version.apk"
             )
             .setAllowedNetworkTypes(DownloadManager.Request.NETWORK_WIFI or DownloadManager.Request.NETWORK_MOBILE)
             .setAllowedOverRoaming(true)
@@ -194,39 +194,41 @@ object AppUpdater {
             -1
         }
         if (id == -1L) return
+        val receiver = object : BroadcastReceiver() {
+            @SuppressLint("Range")
+            override fun onReceive(context: Context?, intent: Intent?) {
+                try {
+                    val downloadId = intent?.getLongExtra(
+                        DownloadManager.EXTRA_DOWNLOAD_ID, -1L
+                    ) ?: -1L
+                    if (downloadId != id) return
+                    runCatching { unregisterReceiver(this) }
+                    downloadManager.getUriForDownloadedFile(downloadId)?.let {
+                        openApk(this@downloadUpdate, it)
+                    }
+                } catch (e: Exception) {
+                    logError(e)
+                }
+            }
+        }
         ContextCompat.registerReceiver(
             this,
-            object : BroadcastReceiver() {
-                @SuppressLint("Range")
-                override fun onReceive(context: Context?, intent: Intent?) {
-                    try {
-                        val downloadId = intent?.getLongExtra(
-                            DownloadManager.EXTRA_DOWNLOAD_ID, id
-                        ) ?: id
-
-                        downloadManager.getUriForDownloadedFile(downloadId)?.let {
-                            openApk(this@downloadUpdate, it)
-                        }
-                    } catch (e: Exception) {
-                        logError(e)
-                    }
-                }
-            }, IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+            receiver,
+            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
             ContextCompat.RECEIVER_EXPORTED
         )
     }
 
     private fun openApk(context: Context, uri: Uri) {
         try {
-            uri.path?.let {
-                val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-                    data = uri
-                }
-                context.startActivity(installIntent)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                setDataAndType(uri, "application/vnd.android.package-archive")
             }
+            context.startActivity(installIntent)
         } catch (e: Exception) {
             logError(e)
         }
@@ -323,26 +325,8 @@ object AppUpdater {
     }
 
     private suspend fun resolveApkUrl(isCustom: Boolean, repo: String, version: String): String? {
-        return if (isCustom) {
-            fetchApkUrlFromCustomUpdater(UPDATER_REPO, version)
-                ?: try {
-                    fetchApkUrlFromGithub(repo, version)
-                } catch (e: Exception) {
-                    fetchApkUrlFromFallback(version, BuildConfig.DEBUG)
-                }
-        } else {
-            try {
-                fetchApkUrlFromGithub(repo, version)
-            } catch (e: Exception) {
-                Logger.log("Github APK fetch failed, trying fallback: ${e.message}")
-                try {
-                    fetchApkUrlFromFallback(version, BuildConfig.DEBUG)
-                } catch (e: Exception) {
-                    Logger.log("Fallback APK fetch failed: ${e.message}")
-                    null
-                }
-            }
-        }
+        // Strictly download APKs from this fork (never upstream Dantotsu).
+        return fetchApkUrlFromCustomUpdater(UPDATER_REPO, version)
     }
 
 }

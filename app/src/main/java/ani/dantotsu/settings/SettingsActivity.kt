@@ -116,8 +116,12 @@ class SettingsActivity : AppCompatActivity(), SettingsHost {
                     topInset = (statusBarHeight / density).dp,
                     bottomInset = (navBarHeight / density).dp,
                     actions = if (outdated) actions.withVersionClick {
-                        openLinkInBrowser("https://github.com/uncripted/DantotsuImmersion/releases/latest")
-                    } else actions,
+                        lifecycleScope.launch(Dispatchers.IO) { AppUpdater.check(this@SettingsActivity, true) }
+                    } else actions.withVersionClick {
+                        if (!BuildConfig.FLAVOR.contains("fdroid")) {
+                            lifecycleScope.launch(Dispatchers.IO) { AppUpdater.check(this@SettingsActivity, true) }
+                        }
+                    },
                 )
             }
         }

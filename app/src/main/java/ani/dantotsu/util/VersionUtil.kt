@@ -1,6 +1,8 @@
 package ani.dantotsu.util
 
 object VersionUtil {
+    private val IMMERSION_REGEX = Regex("""-immersion\.(\d+)""", RegexOption.IGNORE_CASE)
+
     fun isOutdated(latestTag: String, currentVersion: String): Boolean {
         val latest = latestTag.removePrefix("v").trim()
         val current = currentVersion.removePrefix("v").trim()
@@ -20,6 +22,13 @@ object VersionUtil {
                 if (l > c) return true
                 if (l < c) return false
             }
+        }
+
+        // Compare fork immersion release suffix (e.g. 3.2.2-immersion.6 > 3.2.2-immersion.5)
+        val latestImmersion = IMMERSION_REGEX.find(latest)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val currentImmersion = IMMERSION_REGEX.find(current)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (latestImmersion != null || currentImmersion != null) {
+            return (latestImmersion ?: 0) > (currentImmersion ?: 0)
         }
 
         val latestHash = when {
