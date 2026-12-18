@@ -40,3 +40,6 @@ crowdin.yml
 
 #vscode
 .vscode
+
+# Local reference repositories (not committed)
+_reference/
