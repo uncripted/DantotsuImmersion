@@ -60,6 +60,12 @@ class DictionaryManagerSheet : ComposeBottomSheetFragment() {
         if (uri != null) importDictionary(uri)
     }
 
+    override fun onDismiss(dialog: android.content.DialogInterface) {
+        super.onDismiss(dialog)
+        // Settings rows show the dictionary counts; redraw them with what changed here.
+        (activity as? ani.dantotsu.settings.SettingsImmersionActivity)?.reloadDictionaryList()
+    }
+
     override fun onStart() {
         super.onStart()
         val sheet = dialog?.findViewById<android.view.View>(com.google.android.material.R.id.design_bottom_sheet)

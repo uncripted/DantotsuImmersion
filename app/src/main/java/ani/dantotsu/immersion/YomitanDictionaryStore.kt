@@ -145,7 +145,12 @@ class YomitanDictionaryStore private constructor(context: Context) :
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_freq_dict ON frequencies(dict_id)")
     }
 
-    fun getCachedDictionaries(): List<InstalledDictionary> = cachedDictionaries ?: runCatching { listDictionaries() }.getOrDefault(emptyList())
+    /**
+     * The last list read by [listDictionaries], or null if it has not been read yet. Never touches
+     * the database, so it is safe on the main thread (opening the DB after a large import can block
+     * for many seconds while SQLite checkpoints the WAL).
+     */
+    fun peekCachedDictionaries(): List<InstalledDictionary>? = cachedDictionaries
 
     fun listDictionaries(): List<InstalledDictionary> {
         val result = mutableListOf<InstalledDictionary>()

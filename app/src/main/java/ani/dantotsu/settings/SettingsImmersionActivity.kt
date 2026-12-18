@@ -32,6 +32,20 @@ import ani.dantotsu.util.customAlertDialog
 
 class SettingsImmersionActivity : SettingsScreenActivity() {
     override val screen get() = ImmersionScreen
+
+    override fun onResume() {
+        super.onResume()
+        reloadDictionaryList()
+    }
+
+    /** Reads the dictionary list off the main thread, then redraws the rows that show it. */
+    fun reloadDictionaryList() {
+        val store = ani.dantotsu.immersion.YomitanDictionaryStore.getInstance(this)
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { store.listDictionaries() }
+            withContext(Dispatchers.Main) { refresh() }
+        }
+    }
 }
 
 object ImmersionScreen : SettingsScreen(
@@ -122,7 +136,8 @@ object ImmersionScreen : SettingsScreen(
                 icon = R.drawable.ic_round_library_books_24,
                 opensScreen = true,
                 current = { ctx ->
-                    val all = ani.dantotsu.immersion.YomitanDictionaryStore.getInstance(ctx).getCachedDictionaries()
+                    val all = ani.dantotsu.immersion.YomitanDictionaryStore.getInstance(ctx).peekCachedDictionaries()
+                        ?: return@actionRow ctx.getString(R.string.loading)
                     val defs = all.count { !it.isFrequency && it.enabled }
                     val freqs = all.count { it.isFrequency && it.enabled }
                     "$defs dict(s) • $freqs freq list(s)"
@@ -240,9 +255,10 @@ object ImmersionScreen : SettingsScreen(
                 opensScreen = true,
                 current = { ctx ->
                     val freqs = ani.dantotsu.immersion.YomitanDictionaryStore.getInstance(ctx)
-                        .getCachedDictionaries()
-                        .filter { it.isFrequency && it.enabled }
-                    if (freqs.isEmpty()) "None imported (tap to add JPDB / Innocent ZIP)"
+                        .peekCachedDictionaries()
+                        ?.filter { it.isFrequency && it.enabled }
+                    if (freqs == null) ctx.getString(R.string.loading)
+                    else if (freqs.isEmpty()) "None imported (tap to add JPDB / Innocent ZIP)"
                     else freqs.joinToString(", ") { it.title }
                 },
                 onClick = { host, _ ->
