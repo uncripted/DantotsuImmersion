@@ -88,8 +88,8 @@ object AppUpdater {
         return CommentsAPI.requestBuilder().get("$url/$version").parsed<FallbackResponse>().downloadUrl
     }
 
-    // Custom updater repo support for itsmechinmoy/dantotsu-updater with multi-ABI APK selection
-    private const val UPDATER_REPO = "itsmechinmoy/dantotsu-updater"
+    // Custom updater repo pointed at this fork so upstream Dantotsu releases don't prompt to overwrite it.
+    private const val UPDATER_REPO = "uncripted/DantotsuImmersion"
 
     private suspend fun fetchFromCustomUpdater(repo: String = UPDATER_REPO): Pair<String, String>? {
         return try {

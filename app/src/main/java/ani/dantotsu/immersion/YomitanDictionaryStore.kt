@@ -4,19 +4,19 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.database.sqlite.SQLiteStatement
 import android.net.Uri
+import android.util.JsonReader
+import android.util.JsonToken
 import ani.dantotsu.Mapper
 import ani.dantotsu.util.Logger
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.BufferedInputStream
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.io.InputStreamReader
 import java.util.zip.ZipInputStream
 
 data class InstalledDictionary(
@@ -40,6 +40,7 @@ data class DictionaryTermEntry(
 
 /**
  * Offline SQLite store for standard Yomitan / Yomichan ZIP dictionaries (index.json + term_bank_*.json).
+ * Streams term_bank JSON directly from ZipInputStream via android.util.JsonReader to keep RAM usage minimal.
  */
 class YomitanDictionaryStore private constructor(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
@@ -162,32 +163,10 @@ class YomitanDictionaryStore private constructor(context: Context) :
     ): InstalledDictionary {
         var title = "Imported Dictionary"
         var revision = "1"
-        val termBanks = mutableListOf<String>()
-
-        context.contentResolver.openInputStream(uri)?.use { raw ->
-            ZipInputStream(BufferedInputStream(raw)).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    val name = entry.name.substringAfterLast('/')
-                    if (name == "index.json") {
-                        val text = zis.readBytes().toString(Charsets.UTF_8)
-                        val obj = Mapper.json.parseToJsonElement(text).jsonObject
-                        title = obj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: title
-                        revision = obj["revision"]?.jsonPrimitive?.contentOrNull ?: revision
-                    } else if (name.startsWith("term_bank_") && name.endsWith(".json")) {
-                        termBanks.add(zis.readBytes().toString(Charsets.UTF_8))
-                    }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
-                }
-            }
-        } ?: error("Could not open dictionary file")
-
-        require(termBanks.isNotEmpty()) { "No term_bank_*.json files found in ZIP" }
-
         val db = writableDatabase
         val priority = listDictionaries().size
         var inserted = 0
+        var bankCount = 0
         var dictId = -1L
 
         db.beginTransaction()
@@ -204,32 +183,35 @@ class YomitanDictionaryStore private constructor(context: Context) :
                 "INSERT INTO terms(dict_id, term, reading, tags, score, glossary) VALUES (?, ?, ?, ?, ?, ?)"
             )
 
-            termBanks.forEachIndexed { idx, bankText ->
-                onProgress("Importing $title (${idx + 1}/${termBanks.size})…")
-                val arr = Mapper.json.parseToJsonElement(bankText).jsonArray
-                for (rowEl in arr) {
-                    val row = rowEl as? JsonArray ?: continue
-                    if (row.size < 6) continue
-                    val term = row[0].jsonPrimitive.contentOrNull?.trim().orEmpty()
-                    if (term.isEmpty()) continue
-                    val reading = row[1].jsonPrimitive.contentOrNull?.trim().orEmpty()
-                    val tags = row[2].jsonPrimitive.contentOrNull?.trim().orEmpty()
-                    val score = row[4].jsonPrimitive.intOrNull ?: 0
-                    val glossList = extractGlossaries(row[5])
-                    if (glossList.isEmpty()) continue
-
-                    stmt.clearBindings()
-                    stmt.bindLong(1, dictId)
-                    stmt.bindString(2, term)
-                    stmt.bindString(3, reading)
-                    stmt.bindString(4, tags)
-                    stmt.bindLong(5, score.toLong())
-                    stmt.bindString(6, glossList.joinToString(GLOSS_SEP))
-                    stmt.executeInsert()
-                    inserted++
+            context.contentResolver.openInputStream(uri)?.use { raw ->
+                ZipInputStream(BufferedInputStream(raw, 65536)).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        val name = entry.name.substringAfterLast('/')
+                        if (name == "index.json") {
+                            val text = zis.readBytes().toString(Charsets.UTF_8)
+                            val obj = Mapper.json.parseToJsonElement(text).jsonObject
+                            title = obj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: title
+                            revision = obj["revision"]?.jsonPrimitive?.contentOrNull ?: revision
+                            onProgress("Importing $title…")
+                        } else if (name.startsWith("term_bank_") && name.endsWith(".json")) {
+                            bankCount++
+                            onProgress("Importing $title (bank $bankCount, $inserted terms)…")
+                            inserted += streamTermBank(zis, dictId, stmt)
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
                 }
+            } ?: error("Could not open dictionary file")
+
+            require(bankCount > 0) { "No term_bank_*.json files found in ZIP" }
+
+            val update = ContentValues().apply {
+                put("title", title)
+                put("revision", revision)
+                put("term_count", inserted)
             }
-            val update = ContentValues().apply { put("term_count", inserted) }
             db.update("dictionaries", update, "id = ?", arrayOf(dictId.toString()))
             db.setTransactionSuccessful()
         } catch (e: Exception) {
@@ -249,31 +231,154 @@ class YomitanDictionaryStore private constructor(context: Context) :
         )
     }
 
-    private fun extractGlossaries(element: JsonElement): List<String> {
-        val out = mutableListOf<String>()
-        when (element) {
-            is JsonArray -> element.forEach { item ->
-                val text = flattenGlossNode(item).trim()
-                if (text.isNotEmpty()) out.add(text)
+    private fun streamTermBank(
+        zis: ZipInputStream,
+        dictId: Long,
+        stmt: SQLiteStatement,
+    ): Int {
+        var count = 0
+        val reader = JsonReader(InputStreamReader(NonClosingInputStream(zis), Charsets.UTF_8))
+        reader.isLenient = true
+        if (reader.peek() != JsonToken.BEGIN_ARRAY) return 0
+        reader.beginArray()
+        while (reader.hasNext()) {
+            if (reader.peek() != JsonToken.BEGIN_ARRAY) {
+                reader.skipValue()
+                continue
+            }
+            reader.beginArray()
+            var col = 0
+            var term = ""
+            var reading = ""
+            var tags = ""
+            var score = 0L
+            val glossaries = mutableListOf<String>()
+
+            while (reader.hasNext()) {
+                when (col) {
+                    0 -> term = readStringOrEmpty(reader).trim()
+                    1 -> reading = readStringOrEmpty(reader).trim()
+                    2 -> tags = readStringOrEmpty(reader).trim()
+                    3 -> reader.skipValue() // rules
+                    4 -> score = readLongOrZero(reader)
+                    5 -> readGlossaries(reader, glossaries)
+                    else -> reader.skipValue()
+                }
+                col++
+            }
+            reader.endArray()
+
+            if (term.isNotEmpty() && glossaries.isNotEmpty()) {
+                stmt.clearBindings()
+                stmt.bindLong(1, dictId)
+                stmt.bindString(2, term)
+                stmt.bindString(3, reading)
+                stmt.bindString(4, tags)
+                stmt.bindLong(5, score)
+                stmt.bindString(6, glossaries.joinToString(GLOSS_SEP))
+                stmt.executeInsert()
+                count++
+            }
+        }
+        reader.endArray()
+        return count
+    }
+
+    private fun readStringOrEmpty(reader: JsonReader): String = when (reader.peek()) {
+        JsonToken.STRING -> reader.nextString()
+        JsonToken.NUMBER -> reader.nextString()
+        JsonToken.NULL -> {
+            reader.nextNull()
+            ""
+        }
+        else -> {
+            reader.skipValue()
+            ""
+        }
+    }
+
+    private fun readLongOrZero(reader: JsonReader): Long = when (reader.peek()) {
+        JsonToken.NUMBER -> try {
+            reader.nextDouble().toLong()
+        } catch (_: Exception) {
+            0L
+        }
+        JsonToken.STRING -> reader.nextString().toLongOrNull() ?: 0L
+        else -> {
+            reader.skipValue()
+            0L
+        }
+    }
+
+    private fun readGlossaries(reader: JsonReader, out: MutableList<String>) {
+        when (reader.peek()) {
+            JsonToken.BEGIN_ARRAY -> {
+                reader.beginArray()
+                while (reader.hasNext()) {
+                    val sb = StringBuilder()
+                    flattenGlossStreaming(reader, sb)
+                    val text = sb.toString().trim()
+                    if (text.isNotEmpty()) out.add(text)
+                }
+                reader.endArray()
             }
             else -> {
-                val text = flattenGlossNode(element).trim()
+                val sb = StringBuilder()
+                flattenGlossStreaming(reader, sb)
+                val text = sb.toString().trim()
                 if (text.isNotEmpty()) out.add(text)
             }
         }
-        return out
     }
 
-    private fun flattenGlossNode(node: JsonElement): String = when (node) {
-        is JsonPrimitive -> node.contentOrNull.orEmpty()
-        is JsonArray -> node.mapNotNull { flattenGlossNode(it).takeIf { s -> s.isNotBlank() } }.joinToString(" ")
-        is JsonObject -> {
-            val type = node["type"]?.jsonPrimitive?.contentOrNull
-            if (type == "image") ""
-            else {
-                val content = node["content"] ?: node["text"]
-                if (content != null) flattenGlossNode(content) else ""
+    private fun flattenGlossStreaming(reader: JsonReader, sb: StringBuilder) {
+        when (reader.peek()) {
+            JsonToken.STRING -> {
+                val s = reader.nextString().trim()
+                if (s.isNotEmpty()) {
+                    if (sb.isNotEmpty()) sb.append(' ')
+                    sb.append(s)
+                }
             }
+            JsonToken.NUMBER -> {
+                if (sb.isNotEmpty()) sb.append(' ')
+                sb.append(reader.nextString())
+            }
+            JsonToken.BEGIN_ARRAY -> {
+                reader.beginArray()
+                while (reader.hasNext()) {
+                    flattenGlossStreaming(reader, sb)
+                }
+                reader.endArray()
+            }
+            JsonToken.BEGIN_OBJECT -> {
+                reader.beginObject()
+                var isImage = false
+                val localSb = StringBuilder()
+                while (reader.hasNext()) {
+                    val key = reader.nextName()
+                    when (key) {
+                        "type" -> {
+                            val type = readStringOrEmpty(reader)
+                            if (type == "image") isImage = true
+                        }
+                        "content", "text" -> flattenGlossStreaming(reader, localSb)
+                        else -> reader.skipValue()
+                    }
+                }
+                reader.endObject()
+                if (!isImage && localSb.isNotEmpty()) {
+                    if (sb.isNotEmpty()) sb.append(' ')
+                    sb.append(localSb)
+                }
+            }
+            else -> reader.skipValue()
+        }
+    }
+
+    private class NonClosingInputStream(input: InputStream) : FilterInputStream(input) {
+        override fun close() {
+            // Keep underlying ZipInputStream open for subsequent entries.
         }
     }
 

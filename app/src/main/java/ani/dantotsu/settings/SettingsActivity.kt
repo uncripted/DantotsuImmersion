@@ -116,7 +116,7 @@ class SettingsActivity : AppCompatActivity(), SettingsHost {
                     topInset = (statusBarHeight / density).dp,
                     bottomInset = (navBarHeight / density).dp,
                     actions = if (outdated) actions.withVersionClick {
-                        openLinkInBrowser("https://github.com/itsmechinmoy/dantotsu-updater/releases/latest")
+                        openLinkInBrowser("https://github.com/uncripted/DantotsuImmersion/releases/latest")
                     } else actions,
                 )
             }
@@ -177,7 +177,7 @@ class SettingsActivity : AppCompatActivity(), SettingsHost {
     private fun checkIfOutdated() {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val res = client.get("https://api.github.com/repos/itsmechinmoy/dantotsu-updater/releases/latest")
+                val res = client.get("https://api.github.com/repos/uncripted/DantotsuImmersion/releases/latest")
                 if (res.code == 200) {
                     val json = Mapper.json.parseToJsonElement(res.text).jsonObject
                     val tagName = json["tag_name"]?.jsonPrimitive?.contentOrNull
