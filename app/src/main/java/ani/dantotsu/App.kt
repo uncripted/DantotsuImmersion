@@ -228,6 +228,15 @@ class App : Application(), GraphProvider<AppGraph> {
             } catch (e: Exception) {
                 Logger.log("Failed to schedule auto backup: ${e.message}")
             }
+            try {
+                ani.dantotsu.immersion.NyaaCacheCleanupWorker.schedule(this@App)
+            } catch (e: Exception) {
+                Logger.log("Failed to schedule Nyaa cache cleanup: ${e.message}")
+            }
+        }
+        applicationScope.launch(Dispatchers.IO) {
+            delay(4000)
+            ani.dantotsu.immersion.NyaaCacheManager.getInstance(this@App).enforceStoragePolicy()
         }
         applicationScope.launch(Dispatchers.IO) {
             delay(10000)

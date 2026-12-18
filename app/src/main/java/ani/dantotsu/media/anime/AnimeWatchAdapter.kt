@@ -157,6 +157,12 @@ class AnimeWatchAdapter(
 
         ui.showParty = !offline
         ui.showTorrent = true
+        ui.showNyaaExplorer = !offline
+        ui.onNyaaExplorer = {
+            ani.dantotsu.immersion.NyaaTorrentExplorerSheet
+                .newInstance(media, isAnime = true)
+                .show(fragment.parentFragmentManager, "NyaaTorrentExplorerSheet")
+        }
         ui.partyActive = ani.dantotsu.together.WatchRoomManager.state.value.isConnected
         ui.onParty = {
             ani.dantotsu.together.WatchRoomBottomSheet
@@ -196,6 +202,7 @@ class AnimeWatchAdapter(
             val actualIndex = watchSources.names.indexOf(displayNames[i])
             val isOffline = watchSources.isDownloadedSource(actualIndex)
             ui.sourceText = displayNames[i]
+            val pickedNyaa = displayNames[i].contains("Nyaa Raws", ignoreCase = true)
             fragment.onSourceChange(actualIndex).apply {
                 ui.titleText = showUserText
                 showUserTextListener = { MainScope().launch { ui.titleText = it } }
@@ -206,6 +213,11 @@ class AnimeWatchAdapter(
             }
             subscribeButton(false)
             fragment.loadEpisodes(actualIndex, isOffline)
+            if (pickedNyaa) {
+                ani.dantotsu.immersion.NyaaTorrentExplorerSheet
+                    .newInstance(media, isAnime = true)
+                    .show(fragment.parentFragmentManager, "NyaaTorrentExplorerSheet")
+            }
         }
 
         ui.onLanguage = { i ->

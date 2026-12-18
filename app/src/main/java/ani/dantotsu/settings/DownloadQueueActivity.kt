@@ -37,8 +37,18 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import ani.dantotsu.immersion.NyaaCacheEntry
+import ani.dantotsu.immersion.NyaaDownloadState
+import ani.dantotsu.immersion.NyaaMediaLauncher
+import ani.dantotsu.snackString
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -86,8 +96,13 @@ class DownloadQueueActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         ThemeManager(this).applyTheme()
         initActivity(this)
+        val initialTab = intent.getIntExtra(EXTRA_INITIAL_TAB, -1)
+        if (initialTab in 0..TAB_NYAA) {
+            viewModel.selectTab(initialTab)
+        }
         setContent {
             DantotsuTheme {
+                var expandedNyaaIds by remember { mutableStateOf<Set<String>>(emptySet()) }
                 Column(
                     Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).navigationBarsPadding()
                 ) {
@@ -124,40 +139,48 @@ class DownloadQueueActivity : AppCompatActivity() {
                             style = TextStyle(fontFamily = PoppinsFamily, fontSize = 14.sp), modifier = Modifier.alpha(0.58f),
                         )
                     }
-                    Card(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-                    ) {
-                        Row(Modifier.padding(MaterialTheme.padding.medium), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    stringResource(R.string.auto_delete_downloads), color = MaterialTheme.colorScheme.onSurface,
-                                    style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp),
-                                )
-                                Text(
-                                    stringResource(R.string.auto_delete_downloads_desc), color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    style = TextStyle(fontFamily = PoppinsFamily, fontSize = 12.sp),
-                                    modifier = Modifier.padding(top = 2.dp).alpha(0.7f),
-                                )
+                    if (viewModel.selectedTabPosition == TAB_NYAA) {
+                        NyaaCacheBudgetCard()
+                    } else {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        ) {
+                            Row(Modifier.padding(MaterialTheme.padding.medium), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        stringResource(R.string.auto_delete_downloads), color = MaterialTheme.colorScheme.onSurface,
+                                        style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp),
+                                    )
+                                    Text(
+                                        stringResource(R.string.auto_delete_downloads_desc), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = TextStyle(fontFamily = PoppinsFamily, fontSize = 12.sp),
+                                        modifier = Modifier.padding(top = 2.dp).alpha(0.7f),
+                                    )
+                                }
+                                Switch(viewModel.autoDelete, onCheckedChange = viewModel::updateAutoDelete)
                             }
-                            Switch(viewModel.autoDelete, onCheckedChange = viewModel::updateAutoDelete)
                         }
                     }
                     PrimaryTabRow(
                         selectedTabIndex = viewModel.selectedTabPosition, containerColor = MaterialTheme.colorScheme.background,
-                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                        modifier = Modifier.padding(horizontal = 4.dp).padding(bottom = 8.dp),
                     ) {
-                        listOf("Anime", "Manga", "Novel").forEachIndexed { i, name ->
+                        listOf("Anime", "Manga", "Novel", stringResource(R.string.nyaa_downloads_tab)).forEachIndexed { i, name ->
                             Tab(
                                 selected = viewModel.selectedTabPosition == i,
                                 selectedContentColor = MaterialTheme.colorScheme.primary,
                                 unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                 onClick = { viewModel.selectTab(i) },
                                 text = {
+                                    val count = viewModel.tabCounts.getOrElse(i) { 0 }
                                     Text(
-                                        if (viewModel.tabCounts[i] > 0) "$name (${viewModel.tabCounts[i]})" else name,
-                                        style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold),
+                                        if (count > 0) "$name ($count)" else name,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 11.5.sp),
                                     )
                                 },
                             )
@@ -165,7 +188,7 @@ class DownloadQueueActivity : AppCompatActivity() {
                     }
                     if (viewModel.items.isEmpty()) {
                         Column(
-                            Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
+                            Modifier.fillMaxSize().padding(horizontal = 32.dp), verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Icon(
@@ -173,9 +196,13 @@ class DownloadQueueActivity : AppCompatActivity() {
                                 modifier = Modifier.size(96.dp).alpha(0.5f),
                             )
                             Text(
-                                stringResource(R.string.download_not_found), color = MaterialTheme.colorScheme.onBackground,
+                                stringResource(
+                                    if (viewModel.selectedTabPosition == TAB_NYAA) R.string.nyaa_downloads_empty
+                                    else R.string.download_not_found
+                                ),
+                                color = MaterialTheme.colorScheme.onBackground,
                                 textAlign = TextAlign.Center,
-                                style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 16.sp),
+                                style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 15.sp),
                                 modifier = Modifier.padding(top = 16.dp).alpha(0.7f),
                             )
                         }
@@ -183,7 +210,23 @@ class DownloadQueueActivity : AppCompatActivity() {
                         val state = rememberLazyListState()
                         LazyColumn(Modifier.fillMaxSize().fadingEdges(state), state, androidx.compose.foundation.layout.PaddingValues(bottom = 64.dp)) {
                             val keys = viewModel.items.uniqueKeys { it.key() }
-                            itemsIndexed(viewModel.items, key = { i, _ -> keys[i] }) { _, item -> DownloadRow(item) }
+                            itemsIndexed(viewModel.items, key = { i, _ -> keys[i] }) { _, item ->
+                                if (item is DownloadsListItem.NyaaEntryItem) {
+                                    NyaaDownloadCard(
+                                        entry = item.entry,
+                                        expanded = item.entry.id in expandedNyaaIds,
+                                        onToggleExpand = {
+                                            expandedNyaaIds = if (item.entry.id in expandedNyaaIds) {
+                                                expandedNyaaIds - item.entry.id
+                                            } else {
+                                                expandedNyaaIds + item.entry.id
+                                            }
+                                        },
+                                    )
+                                } else {
+                                    DownloadRow(item)
+                                }
+                            }
                         }
                     }
                 }
@@ -195,6 +238,263 @@ class DownloadQueueActivity : AppCompatActivity() {
         is DownloadsListItem.Header -> "h:$title"
         is DownloadsListItem.QueueItemWrapper -> "q:${queueItem.type}:${queueItem.uniqueId}"
         is DownloadsListItem.DownloadedMediaItem -> "m:$type:$title"
+        is DownloadsListItem.NyaaEntryItem -> "n:${entry.id}"
+    }
+
+    @Composable
+    private fun NyaaCacheBudgetCard() {
+        val used = viewModel.nyaaTotalCacheBytes
+        val max = viewModel.nyaaMaxCacheBytes.coerceAtLeast(1L)
+        val fraction = (used.toFloat() / max.toFloat()).coerceIn(0f, 1f)
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+        ) {
+            Column(Modifier.padding(MaterialTheme.padding.medium)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            stringResource(R.string.nyaa_cache_usage_title),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp),
+                        )
+                        Text(
+                            "${SizeFormatter.formatBytes(used)} / ${SizeFormatter.formatBytes(max)} • " +
+                                stringResource(R.string.nyaa_cache_usage_desc, viewModel.nyaaTtlDays),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = TextStyle(fontFamily = PoppinsFamily, fontSize = 11.sp),
+                            modifier = Modifier.padding(top = 2.dp).alpha(0.75f),
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.clearUnpinnedNyaaCache { freed ->
+                                snackString(getString(R.string.nyaa_cache_cleared, SizeFormatter.formatBytes(freed)), this@DownloadQueueActivity)
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Text(
+                            stringResource(R.string.nyaa_cache_clear_unpinned),
+                            style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.SemiBold, fontSize = 11.sp),
+                        )
+                    }
+                }
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp).height(6.dp),
+                    trackColor = MaterialTheme.colorScheme.surface,
+                    strokeCap = androidx.compose.ui.graphics.StrokeCap.Round,
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun NyaaDownloadCard(
+        entry: NyaaCacheEntry,
+        expanded: Boolean,
+        onToggleExpand: () -> Unit,
+    ) {
+        val isCached = entry.state == NyaaDownloadState.CACHED
+        val isActive = entry.isActive
+        val isFailed = entry.state == NyaaDownloadState.FAILED || entry.state == NyaaDownloadState.CANCELLED
+
+        fun openEntry() {
+            if (!isCached) return
+            if (entry.isAnime) {
+                NyaaMediaLauncher.openAnimeVideo(
+                    context = this@DownloadQueueActivity,
+                    playbackUrlOrPath = entry.localPath,
+                    episodeTitle = entry.itemTitle,
+                    serverLabel = "Nyaa RAW (Cached)",
+                    fallbackMediaId = entry.mediaId,
+                    fallbackMediaTitle = entry.mediaTitle,
+                    fallbackNativeTitle = entry.mediaNativeTitle,
+                    fallbackCover = entry.mediaCover,
+                )
+            } else if (entry.subChapters.size > 1) {
+                onToggleExpand()
+            } else {
+                NyaaMediaLauncher.openCachedManga(this@DownloadQueueActivity, entry, 0)
+            }
+        }
+
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .clickable(enabled = isCached, onClick = ::openEntry),
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (entry.mediaCover.isNotBlank()) {
+                        NetworkImage(entry.mediaCover, Modifier.size(width = 52.dp, height = 74.dp).clip(RoundedCornerShape(8.dp)))
+                        Spacer(Modifier.width(12.dp))
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = entry.mediaTitle.ifBlank { entry.torrentTitle },
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp),
+                        )
+                        Text(
+                            text = entry.itemTitle,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
+                        )
+                        val meta = buildString {
+                            append(if (entry.isAnime) "Anime" else "Manga")
+                            if (isCached) {
+                                if (!entry.isAnime && entry.totalPages > 0) append(" • ${entry.totalPages}p")
+                                if (entry.subChapters.size > 1) append(" • ${entry.subChapters.size} ch")
+                                append(" • ${SizeFormatter.formatBytes(entry.sizeBytes)}")
+                                append(" • ${formatRelativeAge(entry.lastAccessedAtMs)}")
+                                if (entry.pinned) append(" • Pinned")
+                            } else if (isActive) {
+                                val statusLabel = when (entry.state) {
+                                    NyaaDownloadState.QUEUED -> getString(R.string.nyaa_status_connecting)
+                                    NyaaDownloadState.EXTRACTING -> getString(R.string.nyaa_status_extracting)
+                                    else -> {
+                                        val dl = SizeFormatter.formatBytes(entry.downloadedBytes)
+                                        val tot = SizeFormatter.formatBytes(entry.totalBytes)
+                                        val spd = if (entry.speedBytesPerSec > 0L) " • ${SizeFormatter.formatBytes(entry.speedBytesPerSec)}/s" else ""
+                                        val prs = if (entry.peers > 0) " • ${entry.peers}p" else ""
+                                        "$dl / $tot$spd$prs"
+                                    }
+                                }
+                                append(" • $statusLabel")
+                            } else if (isFailed) {
+                                append(" • ${entry.errorMessage ?: "Failed"}")
+                            }
+                        }
+                        Text(
+                            text = meta,
+                            color = if (isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(fontFamily = PoppinsFamily, fontSize = 11.sp),
+                            modifier = Modifier.padding(top = 2.dp).alpha(0.8f),
+                        )
+                    }
+
+                    when {
+                        isActive -> {
+                            IconButton(onClick = { viewModel.cancelNyaaDownload(entry.id) }) {
+                                Icon(painterResource(R.drawable.ic_circle_cancel), null, tint = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                        isCached -> {
+                            IconButton(onClick = { viewModel.toggleNyaaPin(entry.id) }, modifier = Modifier.size(36.dp)) {
+                                Icon(
+                                    painterResource(if (entry.pinned) R.drawable.ic_round_lock_24 else R.drawable.ic_round_lock_open_24),
+                                    null,
+                                    tint = if (entry.pinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                            IconButton(onClick = { viewModel.deleteNyaaEntry(entry.id) }, modifier = Modifier.size(36.dp)) {
+                                Icon(
+                                    painterResource(R.drawable.ic_round_delete_24),
+                                    null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+                        isFailed -> {
+                            IconButton(onClick = { viewModel.retryNyaaDownload(entry.id) }, modifier = Modifier.size(36.dp)) {
+                                Icon(painterResource(R.drawable.ic_round_refresh_24), null, tint = MaterialTheme.colorScheme.primary)
+                            }
+                            IconButton(onClick = { viewModel.deleteNyaaEntry(entry.id) }, modifier = Modifier.size(36.dp)) {
+                                Icon(painterResource(R.drawable.ic_round_delete_24), null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+
+                if (isActive) {
+                    Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (entry.state == NyaaDownloadState.EXTRACTING || entry.totalBytes <= 0L) {
+                            LinearProgressIndicator(
+                                modifier = Modifier.weight(1f).height(6.dp),
+                                trackColor = MaterialTheme.colorScheme.surface,
+                                strokeCap = androidx.compose.ui.graphics.StrokeCap.Round,
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { entry.progressFraction },
+                                modifier = Modifier.weight(1f).height(6.dp),
+                                trackColor = MaterialTheme.colorScheme.surface,
+                                strokeCap = androidx.compose.ui.graphics.StrokeCap.Round,
+                            )
+                        }
+                        Text(
+                            "${entry.progressPercent}%",
+                            color = MaterialTheme.colorScheme.primary,
+                            style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 12.sp),
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
+                }
+
+                if (isCached && !entry.isAnime && entry.subChapters.size > 1 && expanded) {
+                    Column(
+                        Modifier.padding(top = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        entry.subChapters.forEachIndexed { idx, sub ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { NyaaMediaLauncher.openCachedManga(this@DownloadQueueActivity, entry, idx) },
+                            ) {
+                                Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        sub.name,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        style = TextStyle(fontFamily = PoppinsFamily, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        "${sub.pageCount}p",
+                                        color = MaterialTheme.colorScheme.primary,
+                                        style = TextStyle(fontFamily = PoppinsFamily, fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun formatRelativeAge(timestampMs: Long): String {
+        if (timestampMs <= 0L) return ""
+        val diffMin = ((System.currentTimeMillis() - timestampMs) / 60_000L).coerceAtLeast(0L)
+        return when {
+            diffMin < 2L -> "just now"
+            diffMin < 60L -> "${diffMin}m ago"
+            diffMin < 24 * 60L -> "${diffMin / 60}h ago"
+            else -> "${diffMin / (24 * 60)}d ago"
+        }
     }
 
     @Composable
@@ -300,6 +600,11 @@ class DownloadQueueActivity : AppCompatActivity() {
             show()
         }
     }
+
+    companion object {
+        const val EXTRA_INITIAL_TAB = "extra_initial_tab"
+        const val TAB_NYAA = 3
+    }
 }
 
 sealed class QueueItem {
@@ -344,4 +649,5 @@ sealed class DownloadsListItem {
         val count: Int,
         val sizeBytes: Long
     ) : DownloadsListItem()
+    data class NyaaEntryItem(val entry: NyaaCacheEntry) : DownloadsListItem()
 }

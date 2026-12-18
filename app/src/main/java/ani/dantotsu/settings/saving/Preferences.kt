@@ -404,4 +404,6 @@ enum class PrefName(val data: Pref) {
     ImmersionAutoMineMaxUnknowns(Pref(Location.Player, Int::class, 2)),
     ImmersionAutoMineMaxFreq(Pref(Location.Player, Int::class, 50000)),
     ImmersionExtensionAutoTest(Pref(Location.General, Boolean::class, true)),
+    ImmersionNyaaCacheMaxMb(Pref(Location.General, Int::class, 1536)),
+    ImmersionNyaaCacheTtlDays(Pref(Location.General, Int::class, 7)),
 }

@@ -16,6 +16,9 @@ import ani.dantotsu.download.manga.MangaDownloaderService
 import ani.dantotsu.download.manga.MangaServiceDataSingleton
 import ani.dantotsu.download.novel.NovelDownloaderService
 import ani.dantotsu.download.novel.NovelServiceDataSingleton
+import ani.dantotsu.immersion.NyaaCacheEntry
+import ani.dantotsu.immersion.NyaaCacheManager
+import ani.dantotsu.immersion.NyaaDownloadState
 import ani.dantotsu.media.MediaType
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.util.SizeFormatter
@@ -34,13 +37,31 @@ import uy.kohesive.injekt.api.get
  */
 class DownloadQueueViewModel(private val app: Application) : AndroidViewModel(app) {
     private var updateJob: Job? = null
-    var selectedTabPosition by mutableStateOf(0) // 0: Anime, 1: Manga, 2: Novel
+    private val nyaaCache = NyaaCacheManager.getInstance(app)
+    var selectedTabPosition by mutableStateOf(0) // 0: Anime, 1: Manga, 2: Novel, 3: Nyaa
     val folderSizeCache = mutableMapOf<String, Long>()
     val coverPathCache = mutableMapOf<String, String?>()
     var items by mutableStateOf<List<DownloadsListItem>>(emptyList())
     var statusText by mutableStateOf("")
-    var tabCounts by mutableStateOf(listOf(0, 0, 0))
+    var tabCounts by mutableStateOf(listOf(0, 0, 0, 0))
     var autoDelete by mutableStateOf(PrefManager.getCustomVal("auto_delete_downloads", false))
+    var nyaaEntries by mutableStateOf<List<NyaaCacheEntry>>(emptyList())
+    var nyaaTotalCacheBytes by mutableStateOf(0L)
+    var nyaaMaxCacheBytes by mutableStateOf(nyaaCache.getMaxCacheBytes())
+    var nyaaTtlDays by mutableStateOf(nyaaCache.getTtlDays())
+
+    init {
+        viewModelScope.launch {
+            nyaaCache.entriesFlow.collect { list ->
+                nyaaEntries = list
+                nyaaTotalCacheBytes = nyaaCache.totalCacheBytesFlow.value
+                nyaaMaxCacheBytes = nyaaCache.getMaxCacheBytes()
+                nyaaTtlDays = nyaaCache.getTtlDays()
+                refreshCountsAndStatus()
+                refreshUI()
+            }
+        }
+    }
 
     fun updateAutoDelete(value: Boolean) {
         autoDelete = value
@@ -49,19 +70,52 @@ class DownloadQueueViewModel(private val app: Application) : AndroidViewModel(ap
 
     /** Switches tab and re-measures the downloaded titles for it. */
     fun selectTab(index: Int) {
-        selectedTabPosition = index
-        folderSizeCache.clear()
-        coverPathCache.clear()
-        updateDownloadedMediaSizes(getSelectedMediaType())
+        selectedTabPosition = index.coerceIn(0, DownloadQueueActivity.TAB_NYAA)
+        if (selectedTabPosition != DownloadQueueActivity.TAB_NYAA) {
+            folderSizeCache.clear()
+            coverPathCache.clear()
+            updateDownloadedMediaSizes(getSelectedMediaType())
+        }
         startUpdating()
     }
 
     /** Re-measures folders and starts polling; call when the screen becomes visible. */
     fun onScreenVisible() {
-        folderSizeCache.clear()
-        coverPathCache.clear()
-        updateDownloadedMediaSizes(getSelectedMediaType())
+        nyaaEntries = nyaaCache.entriesFlow.value
+        nyaaTotalCacheBytes = nyaaCache.totalCacheBytesFlow.value
+        nyaaMaxCacheBytes = nyaaCache.getMaxCacheBytes()
+        nyaaTtlDays = nyaaCache.getTtlDays()
+        if (selectedTabPosition != DownloadQueueActivity.TAB_NYAA) {
+            folderSizeCache.clear()
+            coverPathCache.clear()
+            updateDownloadedMediaSizes(getSelectedMediaType())
+        }
         startUpdating()
+    }
+
+    fun cancelNyaaDownload(id: String) {
+        nyaaCache.cancel(id)
+    }
+
+    fun retryNyaaDownload(id: String) {
+        nyaaCache.retry(id)
+    }
+
+    fun toggleNyaaPin(id: String) {
+        nyaaCache.togglePin(id)
+    }
+
+    fun deleteNyaaEntry(id: String) {
+        nyaaCache.delete(id)
+    }
+
+    fun clearUnpinnedNyaaCache(onFreed: (Long) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val freed = nyaaCache.clearUnpinnedCache()
+            withContext(Dispatchers.Main) {
+                onFreed(freed)
+            }
+        }
     }
 
     fun deleteMedia(title: String, type: MediaType) {
@@ -84,22 +138,48 @@ class DownloadQueueViewModel(private val app: Application) : AndroidViewModel(ap
         updateJob = viewModelScope.launch {
             while (isActive) {
                 refreshUI()
-                tabCounts = listOf(
-                    AnimeServiceDataSingleton.currentTasks.size + AnimeServiceDataSingleton.downloadQueue.size,
-                    MangaServiceDataSingleton.currentTasks.size + MangaServiceDataSingleton.downloadQueue.size,
-                    NovelServiceDataSingleton.currentTasks.size + NovelServiceDataSingleton.downloadQueue.size,
-                )
-                val currentType = getSelectedMediaType()
-                val currentTypeActiveList = getActiveQueueTasks(currentType)
-                val activeCount = currentTypeActiveList.count { it.isActive }
-                val queuedCount = currentTypeActiveList.size - activeCount
-                statusText = if (currentTypeActiveList.isNotEmpty() || getDownloadedMediaCount(currentType) > 0) {
-                    "Downloading: $activeCount • Queued: $queuedCount"
-                } else {
-                    app.getString(R.string.download_queue_desc)
-                }
+                refreshCountsAndStatus()
                 delay(1000)
             }
+        }
+    }
+
+    private fun refreshCountsAndStatus() {
+        val nyaaActiveAnime = nyaaEntries.count { it.isAnime && it.isActive }
+        val nyaaActiveManga = nyaaEntries.count { !it.isAnime && it.isActive }
+        val nyaaTotalActiveOrCached = nyaaEntries.count { it.isActive || it.state == NyaaDownloadState.CACHED }
+
+        tabCounts = listOf(
+            AnimeServiceDataSingleton.currentTasks.size + AnimeServiceDataSingleton.downloadQueue.size + nyaaActiveAnime,
+            MangaServiceDataSingleton.currentTasks.size + MangaServiceDataSingleton.downloadQueue.size + nyaaActiveManga,
+            NovelServiceDataSingleton.currentTasks.size + NovelServiceDataSingleton.downloadQueue.size,
+            nyaaTotalActiveOrCached,
+        )
+
+        if (selectedTabPosition == DownloadQueueActivity.TAB_NYAA) {
+            val activeN = nyaaEntries.count { it.isActive }
+            val cachedN = nyaaEntries.count { it.state == NyaaDownloadState.CACHED }
+            statusText = if (activeN > 0 || cachedN > 0) {
+                "Downloading: $activeN • Cached: $cachedN • ${SizeFormatter.formatBytes(nyaaTotalCacheBytes)}"
+            } else {
+                app.getString(R.string.download_queue_desc)
+            }
+            return
+        }
+
+        val currentType = getSelectedMediaType()
+        val currentTypeActiveList = getActiveQueueTasks(currentType)
+        val nyaaActiveForTab = when (currentType) {
+            MediaType.ANIME -> nyaaActiveAnime
+            MediaType.MANGA -> nyaaActiveManga
+            MediaType.NOVEL -> 0
+        }
+        val activeCount = currentTypeActiveList.count { it.isActive } + nyaaActiveForTab
+        val queuedCount = currentTypeActiveList.size - currentTypeActiveList.count { it.isActive }
+        statusText = if (currentTypeActiveList.isNotEmpty() || nyaaActiveForTab > 0 || getDownloadedMediaCount(currentType) > 0) {
+            "Downloading: $activeCount • Queued: $queuedCount"
+        } else {
+            app.getString(R.string.download_queue_desc)
         }
     }
 
@@ -109,7 +189,35 @@ class DownloadQueueViewModel(private val app: Application) : AndroidViewModel(ap
     }
 
     private fun refreshUI() {
-        items = getDownloadsListItems(getSelectedMediaType())
+        items = if (selectedTabPosition == DownloadQueueActivity.TAB_NYAA) {
+            getNyaaTabItems()
+        } else {
+            getDownloadsListItems(getSelectedMediaType())
+        }
+    }
+
+    private fun getNyaaTabItems(): List<DownloadsListItem> {
+        val list = mutableListOf<DownloadsListItem>()
+        val active = nyaaEntries.filter { it.isActive }
+        if (active.isNotEmpty()) {
+            list.add(DownloadsListItem.Header(app.getString(R.string.nyaa_downloads_active_header)))
+            list.addAll(active.map { DownloadsListItem.NyaaEntryItem(it) })
+        }
+        val cached = nyaaEntries.filter { it.state == NyaaDownloadState.CACHED }
+        if (cached.isNotEmpty()) {
+            val cachedSize = SizeFormatter.formatBytes(nyaaTotalCacheBytes)
+            val header = "${app.getString(R.string.nyaa_downloads_cached_header)} ($cachedSize • ${cached.size})"
+            list.add(DownloadsListItem.Header(header))
+            list.addAll(cached.map { DownloadsListItem.NyaaEntryItem(it) })
+        }
+        val failedOrCancelled = nyaaEntries.filter {
+            it.state == NyaaDownloadState.FAILED || it.state == NyaaDownloadState.CANCELLED
+        }
+        if (failedOrCancelled.isNotEmpty()) {
+            list.add(DownloadsListItem.Header(app.getString(R.string.nyaa_downloads_failed_header)))
+            list.addAll(failedOrCancelled.map { DownloadsListItem.NyaaEntryItem(it) })
+        }
+        return list
     }
 
     private fun getDownloadedMediaCount(type: MediaType): Int {
@@ -145,6 +253,17 @@ class DownloadQueueViewModel(private val app: Application) : AndroidViewModel(ap
 
     private fun getDownloadsListItems(type: MediaType): List<DownloadsListItem> {
         val listItems = mutableListOf<DownloadsListItem>()
+
+        // 0. Active Nyaa Downloads matching this tab so users see live progress on Manga/Anime tabs too
+        val matchingNyaaActive = when (type) {
+            MediaType.ANIME -> nyaaEntries.filter { it.isAnime && it.isActive }
+            MediaType.MANGA -> nyaaEntries.filter { !it.isAnime && it.isActive }
+            MediaType.NOVEL -> emptyList()
+        }
+        if (matchingNyaaActive.isNotEmpty()) {
+            listItems.add(DownloadsListItem.Header(app.getString(R.string.nyaa_downloads_active_header)))
+            listItems.addAll(matchingNyaaActive.map { DownloadsListItem.NyaaEntryItem(it) })
+        }
 
         // 1. Active Queue Tasks
         val queueItems = getActiveQueueTasks(type)
@@ -306,6 +425,9 @@ class DownloadQueueViewModel(private val app: Application) : AndroidViewModel(ap
             }
             app.sendBroadcast(intent)
         }
+
+        // Also cancel any active Nyaa downloads
+        nyaaEntries.filter { it.isActive }.forEach { nyaaCache.cancel(it.id) }
 
         startUpdating()
     }

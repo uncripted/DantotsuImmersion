@@ -43,6 +43,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -102,6 +103,7 @@ class SourceHeaderUi(val subscribeView: ImageView) {
     var showParty by mutableStateOf(false)
     var partyActive by mutableStateOf(false)
     var showTorrent by mutableStateOf(false)
+    var showNyaaExplorer by mutableStateOf(false)
     var progressVisible by mutableStateOf(false)
     var continueText by mutableStateOf<String?>(null)
     var continueImageUrl by mutableStateOf<String?>(null)
@@ -126,6 +128,7 @@ class SourceHeaderUi(val subscribeView: ImageView) {
     var onParty: () -> Unit = {}
     var onTorrent: () -> Unit = {}
     var onTorrentLong: () -> Unit = {}
+    var onNyaaExplorer: () -> Unit = {}
     var onNested: () -> Unit = {}
     var onContinue: () -> Unit = {}
     var onChip: (Int) -> Unit = {}
@@ -251,12 +254,89 @@ private fun SourceRows(ui: SourceHeaderUi) {
                 style = headerBold(14), maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
+        val isNyaaSourceSelected = ui.sourceText.contains("Nyaa Raws", ignoreCase = true)
+        if (ui.showNyaaExplorer && !isNyaaSourceSelected) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { ui.onNyaaExplorer() }
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_round_folder_24),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = stringResource(R.string.nyaa_explorer_chip),
+                    color = MaterialTheme.colorScheme.primary,
+                    style = headerBold(13),
+                    maxLines = 1,
+                    modifier = Modifier.padding(start = 5.dp),
+                )
+            }
+        }
         Box(Modifier.weight(1f))
         if (ui.showWrong) {
             Text(
                 stringResource(R.string.wrong), color = MaterialTheme.colorScheme.secondary, style = headerBold(14),
                 textAlign = TextAlign.End, modifier = Modifier.clickable { ui.onWrong() }.padding(12.dp),
             )
+        }
+    }
+    if (ui.showNyaaExplorer && ui.sourceText.contains("Nyaa Raws", ignoreCase = true)) {
+        Surface(
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .clickable { ui.onNyaaExplorer() },
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_round_folder_24),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                    Text(
+                        stringResource(R.string.nyaa_explorer_title),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        style = headerBold(14),
+                        maxLines = 1,
+                    )
+                    Text(
+                        stringResource(R.string.nyaa_explorer_card_subtitle),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = TextStyle(fontFamily = PoppinsFamily, fontSize = 11.sp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(
+                    painterResource(R.drawable.ic_round_arrow_forward_ios_24),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
     }
 }

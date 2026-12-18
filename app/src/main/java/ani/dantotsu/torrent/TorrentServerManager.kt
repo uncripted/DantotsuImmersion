@@ -776,20 +776,483 @@ class TorrentServerManager(private val context: Context) {
 
     private fun downloadTorrentFile(url: String): File? {
         try {
-            val client = okhttp3.OkHttpClient()
-            val request = okhttp3.Request.Builder().url(url).build()
+            val client = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .build()
+            val request = okhttp3.Request.Builder()
+                .url(url)
+                .header("User-Agent", "DantotsuImmersion/1.0")
+                .build()
             client.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
                     val bytes = response.body.bytes()
+                    if (bytes.isEmpty()) return null
                     val tempFile = File.createTempFile("temp", ".torrent", context.cacheDir)
                     tempFile.writeBytes(bytes)
                     return tempFile
                 }
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            Logger.log("TorrentServerManager: downloadTorrentFile failed ($url): ${e.message}")
         }
         return null
+    }
+
+    data class TorrentFilesTransferState(
+        val infoHash: String,
+        val downloadedBytes: Long,
+        val totalBytes: Long,
+        val downloadRateBytesPerSec: Long,
+        val numPeers: Int,
+        val numSeeds: Int,
+        val isFinished: Boolean,
+        val localFiles: List<File>,
+    )
+
+    data class TorrentFileGeometry(
+        val infoHash: String,
+        val fileIndex: Int,
+        val fileOffset: Long,
+        val fileSize: Long,
+        val pieceLength: Long,
+        val totalPieces: Int,
+        val localFile: File,
+    )
+
+    data class PieceRangeProgress(
+        val donePieces: Int,
+        val totalPieces: Int,
+        val downloadedApproxBytes: Long,
+        val totalApproxBytes: Long,
+        val downloadRateBytesPerSec: Long,
+        val numPeers: Int,
+        val numSeeds: Int,
+        val allHave: Boolean,
+    )
+
+    /**
+     * Ensures [infoHash] is attached to libtorrent (with all files initially `Priority.IGNORE`)
+     * and returns exact byte/piece geometry for [fileIndex] without downloading payload.
+     */
+    @Synchronized
+    fun getFileGeometry(
+        url: String,
+        infoHash: String,
+        fileIndex: Int,
+        title: String,
+        fallbackMagnet: String? = null,
+    ): TorrentFileGeometry? {
+        if (isBatteryLowAndNotCharging()) {
+            throw Exception("Battery low and not charging")
+        }
+        start()
+        markUsed()
+
+        val normHash = infoHash.trim().uppercase(Locale.US)
+        val cacheDir = getTorrentCacheDir()
+        var handle: TorrentHandle? = if (HEX_HASH_REGEX.matches(normHash)) {
+            sessionManager.find(Sha1Hash.parseHex(normHash))?.takeIf { it.isValid }
+        } else null
+
+        if (handle == null) {
+            val cachedTi = if (HEX_HASH_REGEX.matches(normHash)) loadCachedTorrentInfo(normHash) else null
+            if (cachedTi != null) {
+                handle = addFromTorrentInfo(cachedTi, normHash, cacheDir)
+            } else if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+                val pair = addTorrentFromUrlWithInfo(url, cacheDir)
+                handle = pair?.first
+                if (pair != null && HEX_HASH_REGEX.matches(normHash)) {
+                    saveMetadataIfMissing(pair.first, normHash)
+                }
+            }
+            if (handle == null) {
+                val magnet = fallbackMagnet?.takeIf { it.startsWith("magnet:", ignoreCase = true) }
+                    ?: url.takeIf { it.startsWith("magnet:", ignoreCase = true) }
+                    ?: if (HEX_HASH_REGEX.matches(normHash)) "magnet:?xt=urn:btih:$normHash" else null
+                if (magnet != null) {
+                    handle = addMagnet(magnet, cacheDir)
+                }
+            }
+        }
+        if (handle == null || !handle.isValid) return null
+        val ti = awaitTorrentInfo(handle) ?: return null
+        val storage = ti.files()
+        if (fileIndex !in 0 until storage.numFiles()) return null
+
+        val realHash = handle.infoHash().toHex().uppercase(Locale.US)
+        sources[realHash] = url
+        attachMagnetTrackers(handle, fallbackMagnet ?: url)
+        return TorrentFileGeometry(
+            infoHash = realHash,
+            fileIndex = fileIndex,
+            fileOffset = storage.fileOffset(fileIndex),
+            fileSize = storage.fileSize(fileIndex),
+            pieceLength = ti.pieceLength().toLong().coerceAtLeast(1L),
+            totalPieces = ti.numPieces(),
+            localFile = File(cacheDir, storage.filePath(fileIndex)),
+        )
+    }
+
+    /**
+     * Atomically sets ONLY [pieces] to [Priority.TOP_PRIORITY] and EVERY other piece in the
+     * torrent to [Priority.IGNORE], enabling byte-range selective downloads inside giant single-ZIP
+     * torrents without fetching the rest of the archive.
+     */
+    @Synchronized
+    fun prioritizeExactPieces(
+        infoHash: String,
+        fileIndex: Int,
+        pieces: Set<Int>,
+        fallbackMagnet: String? = null,
+        keepAliveSentinelPiece: Int? = null,
+    ): Boolean {
+        val normHash = infoHash.trim().uppercase(Locale.US)
+        if (!HEX_HASH_REGEX.matches(normHash) || !sessionManager.isRunning) return false
+        val handle = sessionManager.find(Sha1Hash.parseHex(normHash))?.takeIf { it.isValid } ?: return false
+        val ti = handle.torrentFile() ?: return false
+        val numPieces = ti.numPieces()
+        if (numPieces <= 0) return false
+
+        // Enable ONLY [fileIndex] if currently IGNORE — without pausing/dropping live peers!
+        if (pieces.isNotEmpty() && fileIndex in 0 until ti.numFiles()) {
+            val currentFilePrio = runCatching { handle.filePriority(fileIndex) }.getOrNull()
+            if (currentFilePrio == null || currentFilePrio == Priority.IGNORE) {
+                val filePriorities = Priority.array(Priority.IGNORE, ti.numFiles())
+                filePriorities[fileIndex] = Priority.DEFAULT
+                handle.prioritizeFiles(filePriorities)
+                runCatching { Thread.sleep(80) }
+            }
+        }
+
+        val piecePriorities = Priority.array(Priority.IGNORE, numPieces)
+        if (keepAliveSentinelPiece != null && keepAliveSentinelPiece in 0 until numPieces) {
+            // Prevents libtorrent from flipping to FINISHED and disconnecting seeders between stages
+            piecePriorities[keepAliveSentinelPiece] = Priority.LOW
+        }
+        val sortedPieces = pieces.filter { it in 0 until numPieces }.sorted()
+        for (p in sortedPieces) {
+            piecePriorities[p] = Priority.TOP_PRIORITY
+        }
+        handle.prioritizePieces(piecePriorities)
+        runCatching { handle.clearPieceDeadlines() }
+        // Request highest-index (tail/EOCD) pieces first with tight deadlines
+        sortedPieces.reversed().forEachIndexed { order, p ->
+            if (!handle.havePiece(p)) {
+                runCatching { handle.setPieceDeadline(p, (order * 150).coerceAtMost(30_000)) }
+            }
+        }
+        if (pieces.isNotEmpty()) {
+            val existingPeers = runCatching { handle.status().numPeers() }.getOrDefault(0)
+            if (existingPeers == 0) {
+                attachMagnetTrackers(handle, fallbackMagnet ?: sourceFor(normHash))
+            }
+            handle.resume()
+        }
+        markUsed()
+        return true
+    }
+
+    /** Returns live piece-level transfer progress for [pieces]. */
+    fun getPiecesProgress(infoHash: String, pieces: Set<Int>): PieceRangeProgress? {
+        if (pieces.isEmpty() || !sessionManager.isRunning) return null
+        val normHash = infoHash.trim().uppercase(Locale.US)
+        if (!HEX_HASH_REGEX.matches(normHash)) return null
+        val handle = sessionManager.find(Sha1Hash.parseHex(normHash))?.takeIf { it.isValid } ?: return null
+        val ti = handle.torrentFile() ?: return null
+        val pieceLen = ti.pieceLength().toLong().coerceAtLeast(1L)
+        val totalSize = ti.totalSize()
+        val numPieces = ti.numPieces()
+        val status = runCatching { handle.status() }.getOrNull() ?: return null
+
+        var doneCount = 0
+        var doneBytes = 0L
+        var totalBytes = 0L
+        for (p in pieces) {
+            if (p !in 0 until numPieces) continue
+            val pSize = if (p == numPieces - 1) {
+                (totalSize - p.toLong() * pieceLen).coerceAtLeast(1L)
+            } else pieceLen
+            totalBytes += pSize
+            if (handle.havePiece(p)) {
+                doneCount++
+                doneBytes += pSize
+            }
+        }
+        return PieceRangeProgress(
+            donePieces = doneCount,
+            totalPieces = pieces.size,
+            downloadedApproxBytes = doneBytes,
+            totalApproxBytes = totalBytes,
+            downloadRateBytesPerSec = status.downloadPayloadRate().toLong().coerceAtLeast(0L),
+            numPeers = status.numPeers().coerceAtLeast(0),
+            numSeeds = status.numSeeds().coerceAtLeast(0),
+            allHave = doneCount >= pieces.size,
+        )
+    }
+
+    /** Flushes libtorrent's write-behind disk cache so verified pieces are readable from disk. */
+    fun flushTorrentCache(infoHash: String) {
+        val normHash = infoHash.trim().uppercase(Locale.US)
+        if (!HEX_HASH_REGEX.matches(normHash) || !sessionManager.isRunning) return
+        val handle = runCatching { sessionManager.find(Sha1Hash.parseHex(normHash)) }.getOrNull() ?: return
+        if (handle.isValid) {
+            runCatching { handle.flushCache() }
+        }
+    }
+
+    /**
+     * Inspects a `.torrent` file list without starting any payload download.
+     * For HTTP(S) `.torrent` URLs (such as Nyaa RSS links), parses metadata directly in ~300ms
+     * without even touching the BitTorrent swarm. Falls back to cached metadata or magnet metadata.
+     */
+    fun inspectTorrentFiles(
+        url: String,
+        title: String,
+        fallbackMagnet: String? = null,
+    ): Torrent? {
+        // 1. Fast path: HTTP(S) .torrent URL -> parse TorrentInfo locally without swarm wait
+        if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+            val tempFile = downloadTorrentFile(url)
+            if (tempFile != null) {
+                try {
+                    val ti = TorrentInfo(tempFile)
+                    val hash = ti.infoHash().toHex().uppercase(Locale.US)
+                    sources[hash] = url
+                    runCatching { metadataCache.save(hash, tempFile.readBytes()) }
+                    return torrentFromInfo(ti, hash, title)
+                } catch (e: Exception) {
+                    Logger.log("TorrentServerManager: inspectTorrentFiles parse error: ${e.message}")
+                } finally {
+                    runCatching { tempFile.delete() }
+                }
+            }
+        }
+
+        // 2. Cached metadata path for magnets / known infoHashes
+        val magnetOrUrl = if (url.startsWith("magnet:", ignoreCase = true)) url else fallbackMagnet
+        if (!magnetOrUrl.isNullOrBlank() && magnetOrUrl.startsWith("magnet:", ignoreCase = true)) {
+            val hash = runCatching { parseMagnetHash(magnetOrUrl) }.getOrNull()
+            if (!hash.isNullOrBlank()) {
+                loadCachedTorrentInfo(hash)?.let { cachedTi ->
+                    sources[hash.uppercase(Locale.US)] = url
+                    return torrentFromInfo(cachedTi, hash.uppercase(Locale.US), title)
+                }
+            }
+            // 3. Swarm metadata fallback (all files stay Priority.IGNORE)
+            return runCatching { addTorrent(magnetOrUrl, title) }.getOrNull()
+        }
+
+        return null
+    }
+
+    private fun torrentFromInfo(ti: TorrentInfo, infoHash: String, title: String): Torrent {
+        val fileStorage = ti.files()
+        val fileStats = List(fileStorage.numFiles()) { i ->
+            FileStat(
+                id = i,
+                path = fileStorage.filePath(i),
+                length = fileStorage.fileSize(i),
+            )
+        }
+        return Torrent(
+            title = title,
+            name = ti.name().ifBlank { title },
+            hash = infoHash,
+            torrent_size = ti.totalSize(),
+            file_stats = fileStats,
+        )
+    }
+
+    /**
+     * Starts or updates selective download for ONLY [fileIndices] inside [url]/[infoHash].
+     * Every unselected file stays at [Priority.IGNORE] so large multi-volume torrents never
+     * download unwanted volumes.
+     */
+    @Synchronized
+    fun ensureSelectiveDownload(
+        url: String,
+        infoHash: String,
+        fileIndices: Set<Int>,
+        title: String,
+        fallbackMagnet: String? = null,
+    ): TorrentHandle? {
+        if (fileIndices.isEmpty()) return null
+        if (isBatteryLowAndNotCharging()) {
+            throw Exception("Battery low and not charging")
+        }
+        start()
+        markUsed()
+
+        val normHash = infoHash.trim().uppercase(Locale.US)
+        val cacheDir = getTorrentCacheDir()
+        var handle: TorrentHandle? = if (HEX_HASH_REGEX.matches(normHash)) {
+            sessionManager.find(Sha1Hash.parseHex(normHash))?.takeIf { it.isValid }
+        } else null
+
+        if (handle == null) {
+            val cachedTi = if (HEX_HASH_REGEX.matches(normHash)) loadCachedTorrentInfo(normHash) else null
+            if (cachedTi != null) {
+                handle = addFromTorrentInfo(cachedTi, normHash, cacheDir)
+            } else if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+                val pair = addTorrentFromUrlWithInfo(url, cacheDir)
+                handle = pair?.first
+                if (pair != null && HEX_HASH_REGEX.matches(normHash)) {
+                    saveMetadataIfMissing(pair.first, normHash)
+                }
+            }
+            if (handle == null) {
+                val magnet = fallbackMagnet?.takeIf { it.startsWith("magnet:", ignoreCase = true) }
+                    ?: url.takeIf { it.startsWith("magnet:", ignoreCase = true) }
+                    ?: if (HEX_HASH_REGEX.matches(normHash)) "magnet:?xt=urn:btih:$normHash" else null
+                if (magnet != null) {
+                    handle = addMagnet(magnet, cacheDir)
+                }
+            }
+        }
+
+        if (handle == null || !handle.isValid) return null
+        val ti = awaitTorrentInfo(handle) ?: return null
+        val realHash = handle.infoHash().toHex().uppercase(Locale.US)
+        sources[realHash] = url
+
+        val priorities = Priority.array(Priority.IGNORE, ti.numFiles())
+        for (idx in fileIndices) {
+            if (idx in 0 until ti.numFiles()) {
+                priorities[idx] = Priority.TOP_PRIORITY
+            }
+        }
+        handle.prioritizeFiles(priorities)
+        attachMagnetTrackers(handle, fallbackMagnet ?: url)
+        handle.resume()
+        return handle
+    }
+
+    /** Returns live per-file transfer progress and local paths for [fileIndices]. */
+    fun getFilesTransferProgress(infoHash: String, fileIndices: List<Int>): TorrentFilesTransferState? {
+        if (fileIndices.isEmpty() || !sessionManager.isRunning) return null
+        val normHash = infoHash.trim().uppercase(Locale.US)
+        if (!HEX_HASH_REGEX.matches(normHash)) return null
+        val handle = sessionManager.find(Sha1Hash.parseHex(normHash))?.takeIf { it.isValid } ?: return null
+        val ti = handle.torrentFile() ?: return null
+        val storage = ti.files()
+        val progressArr = runCatching { handle.fileProgress() }.getOrNull() ?: return null
+        val status = runCatching { handle.status() }.getOrNull() ?: return null
+        val cacheDir = getTorrentCacheDir()
+
+        var downloaded = 0L
+        var total = 0L
+        val files = ArrayList<File>(fileIndices.size)
+        for (idx in fileIndices) {
+            if (idx !in 0 until storage.numFiles()) continue
+            val size = storage.fileSize(idx).coerceAtLeast(0L)
+            val done = progressArr.getOrNull(idx)?.coerceIn(0L, size) ?: 0L
+            downloaded += done
+            total += size
+            files.add(File(cacheDir, storage.filePath(idx)))
+        }
+        val finished = total > 0L && downloaded >= total && files.all { it.exists() }
+        return TorrentFilesTransferState(
+            infoHash = normHash,
+            downloadedBytes = downloaded,
+            totalBytes = total,
+            downloadRateBytesPerSec = status.downloadPayloadRate().toLong().coerceAtLeast(0L),
+            numPeers = status.numPeers().coerceAtLeast(0),
+            numSeeds = status.numSeeds().coerceAtLeast(0),
+            isFinished = finished,
+            localFiles = files,
+        )
+    }
+
+    /**
+     * Re-applies active file priorities for [infoHash], or removes the torrent handle AND
+     * deletes its raw piece data from `torrent_cache` when [activeFileIndices] is empty
+     * (unless currently streaming as [activeTorrentHash]).
+     */
+    @Synchronized
+    fun updateSelectivePrioritiesOrRemove(
+        infoHash: String,
+        activeFileIndices: Set<Int>,
+        deleteFilesWhenRemoved: Boolean = true,
+    ) {
+        val normHash = infoHash.trim().uppercase(Locale.US)
+        if (!HEX_HASH_REGEX.matches(normHash) || !sessionManager.isRunning) return
+        val handle = sessionManager.find(Sha1Hash.parseHex(normHash))?.takeIf { it.isValid } ?: return
+        val ti = handle.torrentFile()
+
+        if (activeFileIndices.isEmpty()) {
+            // Never yank a torrent actively streaming in MpvPlayerActivity
+            if (activeTorrentHash?.equals(normHash, ignoreCase = true) == true) return
+            try {
+                if (deleteFilesWhenRemoved) {
+                    sessionManager.remove(handle, SessionHandle.DELETE_FILES)
+                    runCatching { resumeFileFor(normHash)?.delete() }
+                } else {
+                    sessionManager.remove(handle)
+                }
+            } catch (e: Exception) {
+                Logger.log("TorrentServerManager: selective remove failed ($normHash): ${e.message}")
+            }
+            return
+        }
+
+        if (ti != null) {
+            val priorities = Priority.array(Priority.IGNORE, ti.numFiles())
+            for (idx in activeFileIndices) {
+                if (idx in 0 until ti.numFiles()) {
+                    priorities[idx] = Priority.TOP_PRIORITY
+                }
+            }
+            runCatching { handle.prioritizeFiles(priorities) }
+        }
+    }
+
+    /**
+     * Cleans up unreferenced raw piece files/folders in `torrent_cache` and stale `temp*.torrent`
+     * files in `cacheDir` so background torrent data never ghosts disk storage.
+     */
+    fun cleanupOrphanedTorrentCache(activeHashes: Set<String>) {
+        try {
+            val activeTopNames = mutableSetOf<String>()
+            val hashes = activeHashes.map { it.uppercase(Locale.US) }.toMutableSet()
+            activeTorrentHash?.uppercase(Locale.US)?.let { hashes.add(it) }
+
+            if (sessionManager.isRunning) {
+                for (h in hashes) {
+                    if (!HEX_HASH_REGEX.matches(h)) continue
+                    val handle = runCatching { sessionManager.find(Sha1Hash.parseHex(h)) }.getOrNull()
+                    val ti = handle?.takeIf { it.isValid }?.torrentFile() ?: continue
+                    val storage = ti.files()
+                    for (i in 0 until storage.numFiles()) {
+                        val top = storage.filePath(i).replace('\\', '/').substringBefore('/')
+                        if (top.isNotBlank()) activeTopNames.add(top)
+                    }
+                    activeTopNames.add(".${h.lowercase(Locale.US)}.parts")
+                }
+            }
+
+            val cacheDir = getTorrentCacheDir()
+            val now = System.currentTimeMillis()
+            cacheDir.listFiles()?.forEach { entry ->
+                val isProtected = entry.name in activeTopNames
+                val isRecent = (now - entry.lastModified()) < 15 * 60 * 1000L && hashes.isNotEmpty()
+                if (!isProtected && !isRecent) {
+                    entry.deleteRecursively()
+                }
+            }
+
+            // Clean up stray temp*.torrent files older than 30 minutes
+            context.cacheDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.name.startsWith("temp") && file.name.endsWith(".torrent") &&
+                    (now - file.lastModified()) > 30 * 60 * 1000L
+                ) {
+                    file.delete()
+                }
+            }
+        } catch (e: Exception) {
+            Logger.log("TorrentServerManager: cleanupOrphanedTorrentCache error: ${e.message}")
+        }
     }
 
     fun pauseActiveTorrent() {

@@ -1141,6 +1141,18 @@ class MediaDetailsViewModel : ViewModel() {
         selected: Selected,
         post: Boolean = true
     ): Boolean {
+        if (chapter.images().isNotEmpty()) {
+            if (post) mangaChapter.postValue(chapter)
+            return true
+        }
+        if (chapter.link.startsWith(ani.dantotsu.immersion.NyaaMediaLauncher.LOCAL_DIR_PREFIX)) {
+            val dirPath = chapter.link.removePrefix(ani.dantotsu.immersion.NyaaMediaLauncher.LOCAL_DIR_PREFIX)
+            val localImages = ani.dantotsu.immersion.NyaaMediaLauncher.loadImagesFromDirectory(dirPath)
+            if (localImages.isEmpty()) return false
+            chapter.addImages(localImages)
+            if (post) mangaChapter.postValue(chapter)
+            return true
+        }
         val parser = mangaReadSources?.get(selected.sourceIndex)
         val timeoutMs = if (parser is ani.dantotsu.parsers.NyaaRawsMangaParser) 45_000L else 20_000L
         return tryWithSuspend(true) {

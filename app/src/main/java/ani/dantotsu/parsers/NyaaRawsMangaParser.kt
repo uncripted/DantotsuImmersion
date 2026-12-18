@@ -84,16 +84,14 @@ class NyaaRawsMangaParser : MangaParser() {
             torrentManager.start()
             setUserText("Fetching manga torrent metadata...")
 
-            val torrent = withTimeoutOrNull(25_000L) {
-                torrentManager.addTorrent(
+            val torrent = withTimeoutOrNull(12_000L) {
+                torrentManager.inspectTorrentFiles(
                     url = mangaLink,
                     title = sManga.title.ifBlank { "Nyaa Raw Manga" },
-                    poster = "",
-                    data = "",
-                    save = false,
+                    fallbackMagnet = extra?.get("magnetUrl"),
                 )
             } ?: run {
-                setUserText("Torrent metadata timed out (no active peers)")
+                setUserText("Tap Nyaa Raws Explorer above to browse torrent files")
                 return emptyList()
             }
 
@@ -210,6 +208,15 @@ class NyaaRawsMangaParser : MangaParser() {
                 val streamUrl = parts[3]
 
                 val app = Injekt.get<Application>()
+                // Fast path: reuse persistent NyaaCacheManager chapter if already downloaded via SeAnime tree explorer
+                val cache = ani.dantotsu.immersion.NyaaCacheManager.getInstance(app)
+                cache.findCached(hash, "arc:$fileId")?.let { cached ->
+                    cache.touch(cached.id)
+                    val dirPath = cached.subChapters.firstOrNull()?.dirPath ?: cached.localPath
+                    val cachedImgs = ani.dantotsu.immersion.NyaaMediaLauncher.loadImagesFromDirectory(dirPath)
+                    if (cachedImgs.isNotEmpty()) return@withContext cachedImgs
+                }
+
                 val rootCache = File(app.cacheDir, "nyaa_manga").apply { mkdirs() }
                 val targetDir = File(rootCache, "${hash}_$fileId")
                 val doneMarker = File(targetDir, ".extracted")

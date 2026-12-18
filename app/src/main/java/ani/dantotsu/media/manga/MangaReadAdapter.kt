@@ -112,12 +112,22 @@ class MangaReadAdapter(
         val source = setupSourceDropdown()
         setupSubscribeButton()
 
-        ui.showTorrent = false
+        ui.showTorrent = !offline
+        ui.onTorrent = { openNyaaExplorer() }
+        ui.onTorrentLong = { toast(fragment.getString(R.string.nyaa_explorer_title)) }
+        ui.showNyaaExplorer = !offline
+        ui.onNyaaExplorer = { openNyaaExplorer() }
         ui.showParty = false
         // read at tap time: the source picked after this bind, not the one it was bound with
         ui.onNested = { showLayoutOptionsDialog(media.selected?.sourceIndex ?: source) }
 
         handleChapters()
+    }
+
+    private fun openNyaaExplorer() {
+        ani.dantotsu.immersion.NyaaTorrentExplorerSheet
+            .newInstance(media, isAnime = false)
+            .show(fragment.parentFragmentManager, "NyaaTorrentExplorerSheet")
     }
 
     private fun setupHeaderControls(offline: Boolean) {
@@ -174,6 +184,7 @@ class MangaReadAdapter(
         ui.onSource = { i ->
             val actualIndex = mangaReadSources.names.indexOf(displayNames[i])
             ui.sourceText = displayNames[i]
+            val pickedNyaa = displayNames[i].contains("Nyaa Raws", ignoreCase = true)
             fragment.onSourceChange(actualIndex).apply {
                 ui.titleText = showUserText
                 showUserTextListener = { MainScope().launch { ui.titleText = it } }
@@ -183,6 +194,9 @@ class MangaReadAdapter(
             subscribeButton(false)
             val invalidate = actualIndex == mangaReadSources.names.size - 1
             fragment.loadChapters(actualIndex, invalidate)
+            if (pickedNyaa) {
+                openNyaaExplorer()
+            }
         }
 
         ui.onLanguage = { i ->

@@ -285,6 +285,98 @@ object ImmersionScreen : SettingsScreen(
                 },
             ),
         )),
+        Section(R.string.immersion_section_nyaa_cache, listOf(
+            Row(
+                id = PrefName.ImmersionNyaaCacheMaxMb.name,
+                title = R.string.immersion_nyaa_cache_limit,
+                summary = R.string.immersion_nyaa_cache_limit_desc,
+                icon = R.drawable.ic_download_24,
+                keys = listOf(PrefName.ImmersionNyaaCacheMaxMb),
+                kind = Kind.Choice(
+                    labels = { nyaaCacheLimitChoices.map { it.first } },
+                    get = {
+                        val cur = PrefManager.getVal<Int>(PrefName.ImmersionNyaaCacheMaxMb)
+                        nyaaCacheLimitChoices.indexOfFirst { it.second == cur }.coerceAtLeast(0)
+                    },
+                    set = { host, index ->
+                        val picked = nyaaCacheLimitChoices.getOrNull(index)?.second ?: 1536
+                        PrefManager.setVal(PrefName.ImmersionNyaaCacheMaxMb, picked)
+                        ani.dantotsu.immersion.NyaaCacheManager.getInstance(host.activity).enforceStoragePolicyAsync()
+                        host.refresh()
+                    },
+                ),
+            ),
+            Row(
+                id = PrefName.ImmersionNyaaCacheTtlDays.name,
+                title = R.string.immersion_nyaa_cache_ttl,
+                summary = R.string.immersion_nyaa_cache_ttl_desc,
+                icon = R.drawable.ic_round_refresh_24,
+                keys = listOf(PrefName.ImmersionNyaaCacheTtlDays),
+                kind = Kind.Choice(
+                    labels = { nyaaCacheTtlChoices.map { it.first } },
+                    get = {
+                        val cur = PrefManager.getVal<Int>(PrefName.ImmersionNyaaCacheTtlDays)
+                        nyaaCacheTtlChoices.indexOfFirst { it.second == cur }.coerceAtLeast(0)
+                    },
+                    set = { host, index ->
+                        val picked = nyaaCacheTtlChoices.getOrNull(index)?.second ?: 7
+                        PrefManager.setVal(PrefName.ImmersionNyaaCacheTtlDays, picked)
+                        ani.dantotsu.immersion.NyaaCacheManager.getInstance(host.activity).enforceStoragePolicyAsync()
+                        host.refresh()
+                    },
+                ),
+            ),
+            actionRow(
+                id = "immersion_nyaa_open_downloads",
+                title = R.string.immersion_nyaa_open_downloads,
+                summary = R.string.immersion_nyaa_open_downloads_desc,
+                icon = R.drawable.ic_round_folder_24,
+                opensScreen = true,
+                current = { ctx ->
+                    val bytes = ani.dantotsu.immersion.NyaaCacheManager.getInstance(ctx).totalCacheBytesFlow.value
+                    ani.dantotsu.util.SizeFormatter.formatBytes(bytes)
+                },
+                onClick = { host, _ ->
+                    val intent = android.content.Intent(host.activity, DownloadQueueActivity::class.java).apply {
+                        putExtra(DownloadQueueActivity.EXTRA_INITIAL_TAB, DownloadQueueActivity.TAB_NYAA)
+                    }
+                    host.activity.startActivity(intent)
+                },
+            ),
+            actionRow(
+                id = "immersion_nyaa_clear_cache",
+                title = R.string.immersion_nyaa_clear_cache,
+                summary = R.string.immersion_nyaa_clear_cache_desc,
+                icon = R.drawable.ic_round_delete_24,
+                onClick = { host, _ ->
+                    val act = host.activity
+                    act.lifecycleScope.launch(Dispatchers.IO) {
+                        val freed = ani.dantotsu.immersion.NyaaCacheManager.getInstance(act).clearUnpinnedCache()
+                        withContext(Dispatchers.Main) {
+                            host.refresh()
+                            snackString(
+                                act.getString(R.string.nyaa_cache_cleared, ani.dantotsu.util.SizeFormatter.formatBytes(freed)),
+                                act,
+                            )
+                        }
+                    }
+                },
+            ),
+        )),
+    )
+
+    private val nyaaCacheLimitChoices = listOf(
+        "512 MB" to 512,
+        "1.5 GB" to 1536,
+        "3 GB" to 3072,
+        "5 GB" to 5120,
+    )
+
+    private val nyaaCacheTtlChoices = listOf(
+        "3 days" to 3,
+        "7 days" to 7,
+        "14 days" to 14,
+        "30 days" to 30,
     )
 
     private val freqChoices = listOf(

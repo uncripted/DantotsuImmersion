@@ -110,6 +110,7 @@ private fun ListTools(ui: SourceHeaderUi) {
         ActionChip(stringResource(R.string.watch_party), R.drawable.ic_round_groups_24, ui.onParty, iconTint = tint)
     }
     if (ui.showTorrent) ActionChip(null, R.drawable.ic_round_magnet_24, ui.onTorrent)
+    if (ui.showNyaaExplorer) ActionChip(stringResource(R.string.nyaa_explorer_chip), R.drawable.ic_round_folder_24, ui.onNyaaExplorer)
     ListOptionsChip(ui)
 }
 
