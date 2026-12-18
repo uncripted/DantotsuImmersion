@@ -3,6 +3,7 @@ package ani.dantotsu.immersion
 import android.content.DialogInterface
 import android.os.Bundle
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,8 +57,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Clean tokenized Japanese dictionary lookup & Anki mining sheet for anime subtitles and manga OCR.
- * Tapping any word in the sentence snaps to the full token; long-pressing starts from that exact char.
+ * Clean tokenized Japanese dictionary lookup, familiarity tagging, and Anki mining sheet
+ * for anime subtitles and manga OCR.
  */
 class DictionaryLookupSheet : ComposeBottomSheetFragment() {
 
@@ -73,10 +75,15 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
     override fun Content() {
         val context = LocalContext.current
         val coroutineScope = rememberCoroutineScope()
+        val knownStore = remember(context) { AnkiKnownWordsStore.getInstance(context) }
+        val dbRevision by knownStore.revision.collectAsState()
+
         val sentence = arguments?.getString(ARG_SENTENCE).orEmpty()
         val initialStart = arguments?.getInt(ARG_START_OFFSET, 0) ?: 0
         val initialEnd = arguments?.getInt(ARG_END_OFFSET, -1) ?: -1
         val sourceTitle = arguments?.getString(ARG_SOURCE_TITLE)
+        val clipWindow = arguments?.getString(ARG_CLIP_WINDOW)
+        val screenshotPath = arguments?.getString(ARG_SCREENSHOT_PATH)
 
         var startOffset by remember(sentence) {
             mutableIntStateOf(initialStart.coerceIn(0, (sentence.length - 1).coerceAtLeast(0)))
@@ -86,6 +93,7 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
         }
         var loading by remember { mutableStateOf(true) }
         var matches by remember { mutableStateOf<List<LookupMatch>>(emptyList()) }
+        var familiarityByTerm by remember { mutableStateOf<Map<String, WordFamiliarity>>(emptyMap()) }
         var miningKey by remember { mutableStateOf<String?>(null) }
 
         LaunchedEffect(sentence, startOffset, endOffset) {
@@ -94,12 +102,18 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
             matches = withContext(Dispatchers.IO) {
                 JapaneseLookupEngine.lookupTokenOrOffset(context, sentence, startOffset, resolvedEnd)
             }
-            // If we didn't have an explicit token end, highlight the matched surface length.
             if (endOffset <= startOffset && matches.isNotEmpty()) {
                 val len = matches.first().matchedSurface.length.coerceAtLeast(1)
                 endOffset = (startOffset + len).coerceAtMost(sentence.length)
             }
             loading = false
+        }
+
+        LaunchedEffect(matches, dbRevision) {
+            if (matches.isEmpty()) return@LaunchedEffect
+            familiarityByTerm = withContext(Dispatchers.IO) {
+                knownStore.getFamiliarityBatch(matches.map { it.term })
+            }
         }
 
         Surface(
@@ -239,9 +253,24 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                         ) {
                             itemsIndexed(matches, key = { idx, m -> "${idx}_${m.dictionaryTitle}_${m.term}_${m.reading}" }) { idx, match ->
                                 val itemKey = "${idx}_${match.term}"
+                                val fam = familiarityByTerm[match.term] ?: WordFamiliarity.UNKNOWN
                                 MatchCard(
                                     match = match,
+                                    familiarity = fam,
                                     isMining = miningKey == itemKey,
+                                    onCycleFamiliarity = {
+                                        val next = when (fam) {
+                                            WordFamiliarity.UNKNOWN -> WordFamiliarity.LEARNING
+                                            WordFamiliarity.LEARNING -> WordFamiliarity.KNOWN
+                                            WordFamiliarity.KNOWN, WordFamiliarity.MINED -> WordFamiliarity.UNKNOWN
+                                        }
+                                        coroutineScope.launch(Dispatchers.IO) {
+                                            knownStore.setFamiliarity(match.term, next)
+                                            if (match.matchedSurface.isNotBlank() && match.matchedSurface != match.term) {
+                                                knownStore.setFamiliarity(match.matchedSurface, next)
+                                            }
+                                        }
+                                    },
                                     onMine = {
                                         if (miningKey != null) return@MatchCard
                                         miningKey = itemKey
@@ -258,6 +287,8 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                                                     sentence = sentence,
                                                     sentenceTranslation = translation,
                                                     sourceTitle = sourceTitle,
+                                                    clipWindow = clipWindow,
+                                                    screenshotPath = screenshotPath,
                                                 ),
                                             )
                                             withContext(Dispatchers.Main) {
@@ -283,7 +314,9 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
     @Composable
     private fun MatchCard(
         match: LookupMatch,
+        familiarity: WordFamiliarity,
         isMining: Boolean,
+        onCycleFamiliarity: () -> Unit,
         onMine: () -> Unit,
     ) {
         Column(
@@ -317,12 +350,36 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                             )
                         }
                     }
-                    Text(
-                        text = listOf(match.dictionaryTitle, match.tags).filter { it.isNotBlank() }.joinToString(" • "),
-                        fontSize = 11.sp,
-                        fontFamily = PoppinsFamily,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 2.dp),
+                    ) {
+                        val famLabel = when (familiarity) {
+                            WordFamiliarity.UNKNOWN -> "Unknown"
+                            WordFamiliarity.LEARNING -> "Learning"
+                            WordFamiliarity.KNOWN -> "Known"
+                            WordFamiliarity.MINED -> "Mined"
+                        }
+                        Text(
+                            text = famLabel,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = PoppinsFamily,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(MaterialTheme.colorScheme.secondaryContainer)
+                                .clickable { onCycleFamiliarity() }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                        Text(
+                            text = listOf(match.dictionaryTitle, match.tags).filter { it.isNotBlank() }.joinToString(" • "),
+                            fontSize = 11.sp,
+                            fontFamily = PoppinsFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 FilledTonalButton(
                     enabled = !isMining,
@@ -341,15 +398,26 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
             )
             match.glossaries.take(6).forEachIndexed { idx, gloss ->
-                Text(
-                    text = "${idx + 1}. $gloss",
-                    fontSize = 13.sp,
-                    fontFamily = PoppinsFamily,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(bottom = 2.dp),
-                )
+                val cleaned = formatGlossaryForDisplay(gloss)
+                if (cleaned.isNotBlank()) {
+                    Text(
+                        text = "${idx + 1}. $cleaned",
+                        fontSize = 13.sp,
+                        fontFamily = PoppinsFamily,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(bottom = 3.dp),
+                    )
+                }
             }
         }
+    }
+
+    private fun formatGlossaryForDisplay(raw: String): String {
+        return raw
+            .replace(Regex("""\s+forms\s+Ø.*$"""), "")
+            .replace(Regex("""\s+JMdict\s*\|\s*Tatoeba.*$"""), "")
+            .replace(Regex("""\s+JMdict\s*$"""), "")
+            .trim()
     }
 
     companion object {
@@ -357,12 +425,16 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
         private const val ARG_START_OFFSET = "start_offset"
         private const val ARG_END_OFFSET = "end_offset"
         private const val ARG_SOURCE_TITLE = "source_title"
+        private const val ARG_CLIP_WINDOW = "clip_window"
+        private const val ARG_SCREENSHOT_PATH = "screenshot_path"
 
         fun newInstance(
             sentence: String,
             startOffset: Int = 0,
             endOffset: Int = -1,
             sourceTitle: String? = null,
+            clipWindow: String? = null,
+            screenshotPath: String? = null,
         ): DictionaryLookupSheet =
             DictionaryLookupSheet().apply {
                 arguments = Bundle().apply {
@@ -370,6 +442,8 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                     putInt(ARG_START_OFFSET, startOffset)
                     putInt(ARG_END_OFFSET, endOffset)
                     if (!sourceTitle.isNullOrBlank()) putString(ARG_SOURCE_TITLE, sourceTitle)
+                    if (!clipWindow.isNullOrBlank()) putString(ARG_CLIP_WINDOW, clipWindow)
+                    if (!screenshotPath.isNullOrBlank()) putString(ARG_SCREENSHOT_PATH, screenshotPath)
                 }
             }
     }

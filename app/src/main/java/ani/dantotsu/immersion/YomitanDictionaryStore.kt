@@ -353,23 +353,49 @@ class YomitanDictionaryStore private constructor(context: Context) :
             }
             JsonToken.BEGIN_OBJECT -> {
                 reader.beginObject()
-                var isImage = false
+                var skip = false
+                var tagName: String? = null
                 val localSb = StringBuilder()
                 while (reader.hasNext()) {
                     val key = reader.nextName()
                     when (key) {
                         "type" -> {
                             val type = readStringOrEmpty(reader)
-                            if (type == "image") isImage = true
+                            if (type == "image") skip = true
+                        }
+                        "tag" -> tagName = readStringOrEmpty(reader)
+                        "data" -> {
+                            if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                                reader.beginObject()
+                                while (reader.hasNext()) {
+                                    val dk = reader.nextName()
+                                    val dv = readStringOrEmpty(reader)
+                                    if (dk == "content" && (dv == "attribution" || dv == "formsTable" || dv == "backlink")) {
+                                        skip = true
+                                    }
+                                }
+                                reader.endObject()
+                            } else {
+                                reader.skipValue()
+                            }
                         }
                         "content", "text" -> flattenGlossStreaming(reader, localSb)
                         else -> reader.skipValue()
                     }
                 }
                 reader.endObject()
-                if (!isImage && localSb.isNotEmpty()) {
-                    if (sb.isNotEmpty()) sb.append(' ')
-                    sb.append(localSb)
+                if (!skip && localSb.isNotEmpty()) {
+                    when (tagName) {
+                        "rt" -> sb.append('(').append(localSb).append(')')
+                        "li" -> {
+                            if (sb.isNotEmpty()) sb.append("\n• ")
+                            sb.append(localSb)
+                        }
+                        else -> {
+                            if (sb.isNotEmpty() && sb.last() != '\n' && sb.last() != '(') sb.append(' ')
+                            sb.append(localSb)
+                        }
+                    }
                 }
             }
             else -> reader.skipValue()

@@ -21,11 +21,11 @@ Fork of [itsmechinmoy/Dantotsu](https://github.com/itsmechinmoy/Dantotsu) integr
 
 ### Phase 3 — Extension Health Auto-Tester & Manual Anki Mining
 - [x] **Extension Health Checker (SeAnime-style)**: End-to-end auto-prober for installed Anime/Manga extensions (catalog -> episodes/chapters -> playable streams/pages) with live Working / Cloudflare / Broken badges and "Test all" button
-- [x] **Manual Anki Mining & Gemini API**: 1-tap "Mine" button on every dictionary match card with Gemini 2.5 Flash sentence translation and AnkiDroid ContentProvider / Intent / TSV clipboard export
+- [x] **Manual Anki Mining & Gemini API**: 1-tap "Mine" button on every dictionary match card with Gemini 2.5 Flash sentence translation, screenshot capture, clip timestamps, and AnkiDroid ContentProvider / Intent / TSV clipboard export
 - [x] **Fork polish**: Fixed upstream 404 update nag on launch; defaulted Extension Installer to Private for fast installs
-- [ ] **Review Checkpoint #3**
 
 ### Phase 4 — asbplayer-Style Annotations & Auto-Mining
-- [ ] **Anki Word Knowledge DB**: Sync cards from Anki to classify unknown / learning / known words
-- [ ] **Subtitle Annotations**: Highlight/annotate subtitles by familiarity
-- [ ] **Toggleable Auto-Mining**: Optional hands-free mode that mines unknown words (clip, screenshot, sentence, Gemini translation) to the configured Anki deck
+- [x] **Anki Word Knowledge DB**: SQLite store (`AnkiKnownWordsStore`) syncing known/learning words from AnkiDroid ContentProvider plus manual 1-tap familiarity cycling (`Unknown` / `Learning` / `Known` / `Mined`) in lookup
+- [x] **Subtitle Annotations**: Live asbplayer-style highlighting & underlines on the direct clickable subtitle overlay (amber = unknown, sky-blue = learning, emerald = mined, clean white = known)
+- [x] **Toggleable Hands-Free Auto-Mining**: Optional `AutoMineController` that detects unknown content words during playback, captures video screenshot + clip window + Gemini translation, exports silently to AnkiDroid & logs to **Mined cards log** (with 1-tap bulk TSV copy)
+- [x] **End-to-End Emulator Verification**: Tested launch, Extension Health Tester, Immersion Settings, live Jimaku auto-subtitle loading, direct clickable annotated subtitle lookup, and 1-tap mining on `emulator-5554`

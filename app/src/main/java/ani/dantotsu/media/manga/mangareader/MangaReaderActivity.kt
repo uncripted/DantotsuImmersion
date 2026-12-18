@@ -597,7 +597,8 @@ class MangaReaderActivity : AppCompatActivity() {
                                 val combined = ocr.blocks.joinToString(" ") { it.text }.trim()
                                 withContext(Dispatchers.Main) {
                                     if (combined.isNotBlank()) {
-                                        DictionaryLookupSheet.newInstance(combined)
+                                        val title = "${media.userPreferredName} Ch ${chapter.number}"
+                                        DictionaryLookupSheet.newInstance(combined, sourceTitle = title)
                                             .show(supportFragmentManager, "DictionaryLookupSheet")
                                     } else {
                                         ani.dantotsu.media.manga.mangareader.ocr.OcrTranslationBottomSheet.newInstance(softwareBitmap)
@@ -1570,7 +1571,8 @@ class MangaReaderActivity : AppCompatActivity() {
         val url = currentPageImageUrl() ?: return false
         val ocrResult = immersionOcrCache.get(url) ?: return false
         val hit = immersionOcrCache.hitTestBlock(ocrResult, event.rawX, event.rawY, viewW, viewH) ?: return false
-        DictionaryLookupSheet.newInstance(hit.text)
+        val title = if (::chapter.isInitialized) "${media.userPreferredName} Ch ${chapter.number}" else media.userPreferredName
+        DictionaryLookupSheet.newInstance(hit.text, sourceTitle = title)
             .show(supportFragmentManager, "DictionaryLookupSheet")
         return true
     }

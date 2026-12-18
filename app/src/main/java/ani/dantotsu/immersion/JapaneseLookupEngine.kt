@@ -105,6 +105,14 @@ object JapaneseLookupEngine {
                 continue
             }
 
+            // Keep standalone hiragana particles separate when followed by katakana/kanji so
+            // e.g. 'のドア' never falsely merges 'のド' into 'のど' ("throat").
+            if (ch in standaloneParticles && i + 1 < n && (isKatakana(sentence[i + 1]) || isKanji(sentence[i + 1]))) {
+                tokens.add(SubtitleToken(ch.toString(), i, i + 1, isWord = true))
+                i++
+                continue
+            }
+
             // 1. Greedy dictionary longest-match when offline Yomitan dictionaries exist.
             if (hasDict) {
                 val matchedLen = findLongestDictionarySpan(store, sentence, i)
@@ -182,6 +190,8 @@ object JapaneseLookupEngine {
         for (len in maxLen downTo 2) {
             val sub = sentence.substring(start, start + len)
             if (sub.any { isSeparator(it) }) continue
+            val hasMixedHiraKata = sub.any { isHiragana(it) } && sub.any { isKatakana(it) }
+            if (hasMixedHiraKata) continue
             val forms = expandCandidates(sub)
             candidates[len] = forms
             allForms.addAll(forms)

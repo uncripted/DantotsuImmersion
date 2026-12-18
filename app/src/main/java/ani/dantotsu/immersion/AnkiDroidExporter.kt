@@ -3,11 +3,14 @@ package ani.dantotsu.immersion
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import ani.dantotsu.copyToClipboard
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.util.Logger
+import java.io.File
+import java.io.FileOutputStream
 
 data class MinedCard(
     val expression: String,
@@ -16,6 +19,8 @@ data class MinedCard(
     val sentence: String,
     val sentenceTranslation: String? = null,
     val sourceTitle: String? = null,
+    val clipWindow: String? = null,
+    val screenshotPath: String? = null,
 )
 
 enum class AnkiExportOutcome {
@@ -25,36 +30,55 @@ enum class AnkiExportOutcome {
 }
 
 /**
- * Exports mined immersion flashcards to AnkiDroid (via AnkiDroid ContentProvider API when
- * permitted, falling back to AnkiDroid's flashcard intent or clipboard TSV).
+ * Exports mined immersion flashcards (with optional screenshot + Gemini sentence translation +
+ * clip timestamp metadata) to AnkiDroid and logs them into AnkiKnownWordsStore.
  */
 object AnkiDroidExporter {
     private const val ANKI_AUTHORITY = "com.ichi2.anki.flashcards"
     private val NOTES_URI = Uri.parse("content://$ANKI_AUTHORITY/notes")
     private val DECKS_URI = Uri.parse("content://$ANKI_AUTHORITY/decks")
     private val MODELS_URI = Uri.parse("content://$ANKI_AUTHORITY/models")
+    private val MEDIA_URI = Uri.parse("content://$ANKI_AUTHORITY/media")
 
-    fun export(context: Context, card: MinedCard): AnkiExportOutcome {
+    fun saveScreenshot(context: Context, bitmap: Bitmap): String? {
+        return try {
+            val dir = File(context.filesDir, "immersion_media").apply { mkdirs() }
+            val file = File(dir, "mine_${System.currentTimeMillis()}.jpg")
+            FileOutputStream(file).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out)
+            }
+            file.absolutePath
+        } catch (e: Exception) {
+            Logger.log("AnkiDroidExporter: failed to save screenshot: ${e.message}")
+            null
+        }
+    }
+
+    fun export(
+        context: Context,
+        card: MinedCard,
+        allowInteractiveFallback: Boolean = true,
+    ): AnkiExportOutcome {
         val deckName = PrefManager.getVal<String>(PrefName.ImmersionAnkiDeck).trim().ifEmpty { "Dantotsu Immersion" }
         val modelName = PrefManager.getVal<String>(PrefName.ImmersionAnkiModel).trim()
 
-        // 1. Try direct AnkiDroid ContentProvider API.
-        if (tryInsertViaContentProvider(context, card, deckName, modelName)) {
+        // 1. Try direct AnkiDroid ContentProvider API (works completely hands-free in background).
+        val addedDirectly = tryInsertViaContentProvider(context, card, deckName, modelName)
+        AnkiKnownWordsStore.getInstance(context).recordMinedCard(card, exportedToAnki = addedDirectly)
+        if (addedDirectly) {
             return AnkiExportOutcome.ADDED_DIRECTLY
         }
 
-        // 2. Fallback: AnkiDroid / OpenIntents flashcard creation intent.
-        if (trySendFlashcardIntent(context, card, deckName)) {
+        // 2. Interactive intent fallback (only for manual mining; auto-mining stays silent & hands-free).
+        if (allowInteractiveFallback && trySendFlashcardIntent(context, card, deckName)) {
             return AnkiExportOutcome.OPENED_ANKIDROID_INTENT
         }
 
-        // 3. Final fallback: copy clean Anki-ready TSV line to clipboard.
-        val tsv = buildString {
-            append(card.expression)
-            append('\t')
-            append(buildBackHtml(card))
+        // 3. Final fallback: copy clean Anki-ready TSV line to clipboard for manual mining.
+        if (allowInteractiveFallback) {
+            val tsv = "${card.expression}\t${buildBackHtml(card, null)}"
+            copyToClipboard(tsv, false)
         }
-        copyToClipboard(tsv, false)
         return AnkiExportOutcome.COPIED_TO_CLIPBOARD
     }
 
@@ -70,7 +94,8 @@ object AnkiDroidExporter {
             val modelInfo = findModelInfo(resolver, modelName) ?: return false
             val (modelId, fieldCount) = modelInfo
 
-            val fields = buildFieldsForModel(card, fieldCount)
+            val ankiMediaName = card.screenshotPath?.let { uploadMediaToAnki(context, File(it)) }
+            val fields = buildFieldsForModel(card, fieldCount, ankiMediaName)
             val cv = ContentValues().apply {
                 put("mid", modelId)
                 put("flds", fields.joinToString("\u001F"))
@@ -85,9 +110,21 @@ object AnkiDroidExporter {
             }
             true
         } catch (e: Exception) {
-            Logger.log("AnkiDroidExporter: direct API unavailable (${e.message}), using fallback")
+            Logger.log("AnkiDroidExporter: direct API unavailable (${e.message})")
             false
         }
+    }
+
+    private fun uploadMediaToAnki(context: Context, file: File): String? {
+        if (!file.exists()) return null
+        return runCatching {
+            val cv = ContentValues().apply {
+                put("file_uri", Uri.fromFile(file).toString())
+                put("preferred_name", file.nameWithoutExtension)
+            }
+            val uri = context.contentResolver.insert(MEDIA_URI, cv)
+            uri?.lastPathSegment ?: file.name
+        }.getOrNull()
     }
 
     private fun findOrCreateDeckId(resolver: android.content.ContentResolver, deckName: String): Long? {
@@ -118,23 +155,27 @@ object AnkiDroidExporter {
         return fallback
     }
 
-    private fun buildFieldsForModel(card: MinedCard, fieldCount: Int): List<String> {
+    private fun buildFieldsForModel(card: MinedCard, fieldCount: Int, mediaFileName: String?): List<String> {
         if (fieldCount <= 2) {
             val front = if (card.sentence.isNotBlank()) "${card.expression}<br><small>${card.sentence}</small>" else card.expression
-            return listOf(front, buildBackHtml(card))
+            return listOf(front, buildBackHtml(card, mediaFileName))
         }
+        val imageHtml = mediaFileName?.let { "<img src=\"$it\">" }.orEmpty()
+        val meta = listOfNotNull(card.sourceTitle?.takeIf { it.isNotBlank() }, card.clipWindow?.takeIf { it.isNotBlank() })
+            .joinToString(" • ")
         val base = listOf(
             card.expression,
             card.reading,
             card.meaning,
             card.sentence,
             card.sentenceTranslation.orEmpty(),
-            card.sourceTitle.orEmpty(),
+            imageHtml,
+            meta,
         )
         return List(fieldCount) { idx -> base.getOrElse(idx) { "" } }
     }
 
-    private fun buildBackHtml(card: MinedCard): String = buildString {
+    private fun buildBackHtml(card: MinedCard, mediaFileName: String?): String = buildString {
         if (card.reading.isNotBlank() && card.reading != card.expression) {
             append("<b>${card.reading}</b><br>")
         }
@@ -145,8 +186,13 @@ object AnkiDroidExporter {
         if (!card.sentenceTranslation.isNullOrBlank()) {
             append("<br><i>${card.sentenceTranslation}</i>")
         }
-        if (!card.sourceTitle.isNullOrBlank()) {
-            append("<br><small>${card.sourceTitle}</small>")
+        if (!mediaFileName.isNullOrBlank()) {
+            append("<br><img src=\"$mediaFileName\">")
+        }
+        val meta = listOfNotNull(card.sourceTitle?.takeIf { it.isNotBlank() }, card.clipWindow?.takeIf { it.isNotBlank() })
+            .joinToString(" • ")
+        if (meta.isNotBlank()) {
+            append("<br><small>$meta</small>")
         }
     }
 
@@ -156,7 +202,7 @@ object AnkiDroidExporter {
             putExtra("SOURCE_LANGUAGE", "ja")
             putExtra("TARGET_LANGUAGE", "en")
             putExtra("SOURCE_TEXT", card.expression)
-            putExtra("TARGET_TEXT", buildBackHtml(card))
+            putExtra("TARGET_TEXT", buildBackHtml(card, null))
             putExtra("DECK_NAME", deckName)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }

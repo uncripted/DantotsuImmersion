@@ -1833,4 +1833,15 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="immersion_ext_cloudflare">Cloudflare</string>
     <string name="immersion_ext_broken">Broken</string>
     <string name="immersion_ext_testing">Testing…</string>
+    <string name="immersion_anki_sync">Sync Anki word database</string>
+    <string name="immersion_anki_sync_desc">Import known and learning words from AnkiDroid for subtitle annotations</string>
+    <string name="immersion_anki_sync_ok">Synced %1$d words from AnkiDroid</string>
+    <string name="immersion_anki_sync_unavailable">AnkiDroid database unavailable — you can still tag words manually in lookup</string>
+    <string name="immersion_mined_history">Mined cards log</string>
+    <string name="immersion_mined_history_desc">Review manually and auto-mined cards or copy TSV for Anki import</string>
+    <string name="immersion_mined_history_empty">No cards mined yet. Tap any subtitle or manga word and press Mine, or enable Hands-free auto-mining.</string>
+    <string name="immersion_export_tsv">Copy TSV</string>
+    <string name="immersion_tsv_copied">Copied %1$d card(s) as Anki TSV</string>
+    <string name="immersion_auto_mine_on">Hands-free auto-mining enabled</string>
+    <string name="immersion_auto_mine_off">Hands-free auto-mining paused</string>
 </resources>

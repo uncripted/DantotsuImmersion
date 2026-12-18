@@ -3,8 +3,14 @@ package ani.dantotsu.settings
 import android.text.InputType
 import android.widget.EditText
 import android.widget.FrameLayout
+import androidx.lifecycle.lifecycleScope
 import ani.dantotsu.R
+import ani.dantotsu.immersion.AnkiKnownWordsStore
 import ani.dantotsu.immersion.DictionaryManagerSheet
+import ani.dantotsu.immersion.MinedCardsHistorySheet
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ani.dantotsu.settings.rows.Section
 import ani.dantotsu.settings.rows.SettingsHost
 import ani.dantotsu.settings.rows.SettingsScreen
@@ -144,6 +150,41 @@ object ImmersionScreen : SettingsScreen(
                 summary = R.string.immersion_auto_mine_desc,
                 icon = R.drawable.ic_round_auto_awesome_24,
                 enabled = { PrefManager.getVal(PrefName.ImmersionAnnotationsEnabled) },
+            ),
+            actionRow(
+                id = "immersion_anki_sync",
+                title = R.string.immersion_anki_sync,
+                summary = R.string.immersion_anki_sync_desc,
+                icon = R.drawable.ic_round_sync_24,
+                current = { ctx ->
+                    val stats = AnkiKnownWordsStore.getInstance(ctx).getStats()
+                    "Known: ${stats.knownCount} • Learning: ${stats.learningCount} • Mined: ${stats.minedCount}"
+                },
+                onClick = { host, _ ->
+                    val act = host.activity
+                    act.lifecycleScope.launch(Dispatchers.IO) {
+                        val synced = AnkiKnownWordsStore.getInstance(act).syncFromAnkiDroid(act)
+                        withContext(Dispatchers.Main) {
+                            host.refresh()
+                            val msg = if (synced >= 0) {
+                                act.getString(R.string.immersion_anki_sync_ok, synced)
+                            } else {
+                                act.getString(R.string.immersion_anki_sync_unavailable)
+                            }
+                            snackString(msg, act)
+                        }
+                    }
+                },
+            ),
+            actionRow(
+                id = "immersion_mined_history",
+                title = R.string.immersion_mined_history,
+                summary = R.string.immersion_mined_history_desc,
+                icon = R.drawable.ic_round_library_books_24,
+                opensScreen = true,
+                onClick = { host, _ ->
+                    MinedCardsHistorySheet().show(host.activity.supportFragmentManager, "MinedCardsHistorySheet")
+                },
             ),
         )),
         Section(R.string.immersion_section_extensions, listOf(
