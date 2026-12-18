@@ -542,6 +542,7 @@ class MpvPlayerActivity : AppCompatActivity() {
 
         bindControlViews()
         initPlayerManagers()
+        setupImmersionLookupControl()
         observeMpvCallbacks()
         setupScreenshotActions()
         setupCastIntegration()
@@ -557,7 +558,6 @@ class MpvPlayerActivity : AppCompatActivity() {
         exoSource = playerView.findViewById(R.id.exo_source)
         exoSettings = playerView.findViewById(R.id.exo_settings)
         exoSubtitle = playerView.findViewById(R.id.exo_sub)
-        setupImmersionLookupControl()
         exoAudioTrack = playerView.findViewById(R.id.exo_audio)
         exoChapters = playerView.findViewById(R.id.exo_chapters)
         exoChapterTime = playerView.findViewById(R.id.exo_chapter_time)
