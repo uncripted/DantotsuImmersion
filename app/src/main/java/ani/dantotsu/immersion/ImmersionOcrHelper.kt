@@ -99,6 +99,14 @@ object ImmersionOcrHelper {
             }
     }
 
+    /** Katakana that ML Kit returns for the kanji of the same shape. */
+    private val KANJI_LOOKALIKE_KANA = mapOf(
+        'カ' to '力', 'ロ' to '口', 'エ' to '工', 'ニ' to '二', 'ハ' to '八', 'タ' to '夕', 'ト' to '卜',
+    )
+
+    /** The lookalikes common enough as kanji to fix without a ruby to confirm them. */
+    private val UNRUBIED_LOOKALIKE_FIXES = mapOf('カ' to '力', 'ロ' to '口', 'エ' to '工', 'ニ' to '二')
+
     const val ENGINE_MLKIT_FAST = 0
     const val ENGINE_ENHANCED_CROP = 1
     const val ENGINE_GEMINI_FLASH = 2
@@ -143,12 +151,16 @@ object ImmersionOcrHelper {
                 val lensInput = buildEnhancedOcrCrop(rawCrop, minShortSide = 480, maxLongSide = 1600, contrast = 1f, grayscale = false)
                 try {
                     val lines = GoogleLensOcr.recognize(lensInput)
+                    lines?.forEach { l ->
+                        Logger.log("MangaOCR: Lens line '${l.text}' ${l.rect.toShortString()} words=${l.words.joinToString("|") { "${it.text}${it.rect.toShortString()}" }}")
+                    }
                     val lensBubble = lines?.let { bubbleFromLensLines(it, filterFurigana, bubble.isVertical) }
-                    val lensText = lensBubble?.mainText?.trim().orEmpty()
+                    val lensText = lensBubble?.let { correctWithAnchoredFurigana(context, it) }?.trim().orEmpty()
                     if (lensText.isNotEmpty()) {
                         Logger.log("MangaOCR: Google Lens refined '${bubble.mainText}' -> '$lensText'")
                         return@withContext lensText
                     }
+                    Logger.log("MangaOCR: Google Lens returned nothing, using Enhanced Crop")
                 } finally {
                     if (lensInput !== rawCrop) lensInput.recycle()
                 }
@@ -170,8 +182,17 @@ object ImmersionOcrHelper {
                 }
             }
 
-            // Option 1: Gentle 2x upscale + mild contrast cleanup + ML Kit (preserving bubble orientation) + furigana kanji fix
-            val enhanced = buildEnhancedOcrCrop(rawCrop, minShortSide = 360, maxLongSide = 1200, contrast = 1.10f, grayscale = false)
+            // Option 1: upscale + mild contrast cleanup + ML Kit (preserving bubble orientation) + furigana kanji fix.
+            // Scale from the glyph size rather than the crop size: ML Kit misreads dense kanji below
+            // about 40px, and on a full page they are often only 20px, so aim for ~56px glyphs.
+            val glyphSide = bubble.charBoxes
+                .map { min(it.rect.width(), it.rect.height()) }
+                .filter { it > 0 }
+                .sorted()
+                .let { if (it.isEmpty()) 0 else it[it.size / 2] }
+            val glyphScale = if (glyphSide > 0) (56f / glyphSide).coerceIn(1f, 3f) else 1f
+            val minShort = max(360, (min(rawCrop.width, rawCrop.height) * glyphScale).toInt())
+            val enhanced = buildEnhancedOcrCrop(rawCrop, minShortSide = minShort, maxLongSide = 1600, contrast = 1.10f, grayscale = false)
             try {
                 val cropBubbles = recognizeMangaPage(
                     enhanced, filterFurigana, forceVertical = bubble.isVertical, singleBubble = true,
@@ -180,23 +201,30 @@ object ImmersionOcrHelper {
                 val combinedFurigana = (bubble.furigana.map { it.reading } +
                     cropBubbles.flatMap { b -> b.furigana.map { it.reading } }).distinct()
 
-                val origFixed = correctKanjiWithFurigana(context, bubble.mainText, combinedFurigana)
+                val origFixed = correctKanjiWithFurigana(context, correctWithAnchoredFurigana(context, bubble), combinedFurigana)
                 val cropFixed = if (cropText.isNotBlank()) {
-                    correctKanjiWithFurigana(context, cropText, combinedFurigana)
+                    // Each crop bubble carries its own ruby anchors, so fix those first as well.
+                    val anchored = cropBubbles.joinToString("") { correctWithAnchoredFurigana(context, it) }.trim()
+                    correctKanjiWithFurigana(context, anchored, combinedFurigana)
                 } else ""
 
                 // Only replace the original reading if the crop reading is substantially cleaner
                 // (higher multi-character dictionary word score, no stray OCR garbage, similar length).
-                val origScore = scoreJapaneseReadability(context, origFixed)
-                val cropScore = if (cropFixed.isNotBlank()) scoreJapaneseReadability(context, cropFixed) else Int.MIN_VALUE
-                val best = if (cropFixed.isNotBlank() &&
-                    cropFixed.length in (origFixed.length * 0.85f).toInt()..(origFixed.length * 1.15f + 1).toInt() &&
-                    cropScore >= origScore + 12
-                ) {
-                    cropFixed
-                } else {
-                    origFixed
+                // A ruby reading left in the main text (おれたち read as a column instead of as the
+                // ruby of 俺達) is a known word but wrong text, so it costs instead of scoring.
+                val origScore = scoreJapaneseReadability(context, origFixed, combinedFurigana)
+                val cropScore = if (cropFixed.isNotBlank()) scoreJapaneseReadability(context, cropFixed, combinedFurigana) else Int.MIN_VALUE
+                // The zoomed crop often finds a column the full-page pass dropped (a whole 俺達が
+                // column, or a short もっと), so a longer crop reading may win when it also scores
+                // higher; a shorter one must score clearly higher, since it may have lost text.
+                val lenRatio = if (origFixed.isEmpty()) Float.MAX_VALUE else cropFixed.length.toFloat() / origFixed.length
+                val best = when {
+                    cropFixed.isBlank() -> origFixed
+                    lenRatio in 0.85f..1.15f && cropScore >= origScore + 12 -> cropFixed
+                    lenRatio > 1.15f && lenRatio <= 1.8f && cropScore > origScore -> cropFixed
+                    else -> origFixed
                 }
+                Logger.log("MangaOCR: refine page='${bubble.mainText}' crop='$cropText' -> '$best' (origScore=$origScore, cropScore=$cropScore)")
 
                 if (best != bubble.mainText) {
                     Logger.log("MangaOCR: Enhanced crop refined '${bubble.mainText}' -> '$best' (rubies=$combinedFurigana, origScore=$origScore, cropScore=$cropScore)")
@@ -213,7 +241,7 @@ object ImmersionOcrHelper {
     /**
      * Crops the bottom 32% of a video frame (typical subtitle band) and runs Japanese OCR using
      * the user's selected [PrefName.ImmersionSubtitleOcrEngine] (Standard ML Kit, Enhanced Crop,
-     * Gemini 2.5 Flash Vision, or Gemini 2.5 Flash-Lite Vision with automatic local fallback).
+     * Gemini 3.8 Flash Vision, or Gemini 3.5 Flash-Lite Vision with automatic local fallback).
      */
     suspend fun recognizeSubtitleBand(
         frame: Bitmap,
@@ -361,10 +389,15 @@ object ImmersionOcrHelper {
      * (penalizing garbled non-dictionary kanji compounds), so enhanced-crop re-OCR never downgrades
      * a clean full-page recognition.
      */
-    private fun scoreJapaneseReadability(context: Context, text: String): Int {
+    private fun scoreJapaneseReadability(
+        context: Context,
+        text: String,
+        rubyReadings: List<String> = emptyList(),
+    ): Int {
         if (text.isBlank()) return Int.MIN_VALUE / 2
         val store = runCatching { YomitanDictionaryStore.getInstance(context) }.getOrNull()
         val tokens = JapaneseLookupEngine.tokenize(context, text)
+        val leakedRubies = rubyReadings.filter { it.length >= 2 }.toSet()
         var score = 0
         for (tok in tokens) {
             if (!tok.isWord) {
@@ -373,6 +406,10 @@ object ImmersionOcrHelper {
                 continue
             }
             val len = tok.text.length
+            if (tok.text in leakedRubies) {
+                score -= len * len * 6
+                continue
+            }
             val hasKanji = tok.text.any { it in '\u4E00'..'\u9FFF' }
             if (store != null && store.hasEnabledDictionaries()) {
                 val found = store.lookupExact(listOf(tok.text), limit = 1).isNotEmpty()
@@ -387,6 +424,153 @@ object ImmersionOcrHelper {
             }
         }
         return score
+    }
+
+    /**
+     * Uses each furigana span's anchor (the main character the ruby sits beside) to fix the kanji
+     * it annotates, including single kanji that [correctKanjiWithFurigana] skips: ML Kit reading
+     * 力 as 方 beside the ruby ちから gives 方, a valid word that only the ruby can show is wrong.
+     * The kanji run around the anchor is kept when some part of it holding the anchor already has
+     * the ruby as a dictionary reading. Otherwise the part is replaced by the highest-scored
+     * all-kanji dictionary term with that reading and the same length, differing in at most half
+     * its characters (one for one or two kanji).
+     */
+    private fun correctWithAnchoredFurigana(context: Context, bubble: MangaOcrBubble): String {
+        val text = bubble.mainText
+        if (text.isBlank() || bubble.furigana.isEmpty()) return text
+        val store = runCatching { YomitanDictionaryStore.getInstance(context) }.getOrNull() ?: return text
+        if (!runCatching { store.hasEnabledDictionaries() }.getOrDefault(false)) return text
+
+        fun isKanji(c: Char) = c in '一'..'鿿' || c in '㐀'..'䶿' || c == '々' || c == 'ヶ'
+        // Kana that ML Kit returns for kanji of the same shape (力 -> カ, 口 -> ロ). They count as
+        // part of a kanji run here so the ruby beside them can still correct them.
+        fun isKanjiLike(c: Char) = isKanji(c) || c in KANJI_LOOKALIKE_KANA
+        fun isHiragana(c: Char) = c in 'ぁ'..'ゖ'
+        fun lookup(term: String) =
+            runCatching { store.lookupExact(listOf(term), limit = 30) }.getOrDefault(emptyList())
+
+        val chars = text.toCharArray()
+        for (span in bubble.furigana) {
+            val reading = span.reading
+            if (reading.length < 2 || !isPureKanaRuby(reading)) continue
+            // The anchor is the nearest main character; step to an adjacent kanji when it is kana.
+            var anchor = span.anchorCharIndex.coerceIn(0, chars.size - 1)
+            if (!isKanjiLike(chars[anchor])) {
+                anchor = listOf(anchor - 1, anchor + 1).firstOrNull { it in chars.indices && isKanjiLike(chars[it]) } ?: continue
+            }
+            var runStart = anchor
+            while (runStart > 0 && isKanjiLike(chars[runStart - 1])) runStart--
+            var runEnd = anchor + 1
+            while (runEnd < chars.size && isKanjiLike(chars[runEnd])) runEnd++
+
+            // Every part of the run that holds the anchor, longest first.
+            val parts = (runEnd - runStart downTo 1).flatMap { len ->
+                (max(runStart, anchor - len + 1)..min(anchor, runEnd - len)).map { s -> s to len }
+            }
+
+            // Ruby covers only the kanji, so a verb or adjective needs its kana ending added to
+            // match the dictionary: のぞ over 望 before む is the reading のぞむ of 望む.
+            fun okuriganaAfter(end: Int): List<String> {
+                val out = mutableListOf("")
+                var i = end
+                while (i < chars.size && i < end + 3 && isHiragana(chars[i])) {
+                    out.add(String(chars, end, i - end + 1))
+                    i++
+                }
+                // The text shows a conjugated form (払わねえ) and the dictionary only the plain form
+                // (払う): try the plain endings the first kana can come from.
+                val next = chars.getOrNull(end)
+                if (next != null && isHiragana(next)) {
+                    uRowOf(next)?.let { out.add(it.toString()) }
+                    out.add("る"); out.add("い"); out.add("う")
+                    // Sound changes: 払った / 待った (う, つ, る), 読んだ (む, ぬ, ぶ).
+                    if (next == 'っ') out.add("つ")
+                    if (next == 'ん') { out.add("む"); out.add("ぬ"); out.add("ぶ") }
+                }
+                return out.distinct()
+            }
+
+            // Small ruby kana often lose their voicing mark (のぞ read as のそ), so the ruby as read
+            // is tried first, then with one mark restored.
+            val readings = rubyReadingVariants(reading)
+
+            fun matchesRuby(s: Int, len: Int): Boolean {
+                val part = String(chars, s, len)
+                if (part.any { it in KANJI_LOOKALIKE_KANA }) return false
+                return okuriganaAfter(s + len).any { okuri ->
+                    lookup(part + okuri).any { e -> e.term == part + okuri && readings.any { e.reading == it + okuri } }
+                }
+            }
+            if (parts.any { (s, len) -> matchesRuby(s, len) }) continue
+
+            // A run that is already a real compound (今月) was read correctly; a ruby that does not
+            // fit it belongs to other text, so it must not rewrite part of it (今月 -> 腹月).
+            val wholeRun = String(chars, runStart, runEnd - runStart)
+            if (wholeRun.length >= 2 && wholeRun.none { it in KANJI_LOOKALIKE_KANA } &&
+                lookup(wholeRun).any { it.term == wholeRun }
+            ) continue
+
+            // The anchor is only the nearest character, so a ruby can land one column off (かせ
+            // over 稼 anchoring on 強 beside it). When a kanji close by already carries this ruby,
+            // the ruby is that kanji's and nothing here is wrong.
+            val nearby = (max(0, runStart - 6) until min(chars.size, runEnd + 6))
+                .filter { it !in runStart until runEnd && isKanji(chars[it]) }
+            if (nearby.any { i -> (1..3).any { len -> i + len <= chars.size && (i until i + len).all { isKanji(chars[it]) } && matchesRuby(i, len) } }) {
+                continue
+            }
+
+            fixRun@ for ((s, len) in parts) {
+                val part = String(chars, s, len)
+                val maxDiff = max(1, len / 2)
+                for (r in readings) {
+                    for (okuri in okuriganaAfter(s + len)) {
+                        val match = lookup(r + okuri)
+                            .filter { it.reading == r + okuri && it.term.endsWith(okuri) }
+                            .map { it.term.dropLast(okuri.length) }
+                            .firstOrNull { k ->
+                                k.length == len && k.all(::isKanji) && hammingDistance(k, part) <= maxDiff
+                            } ?: continue
+                        Logger.log("MangaOCR: ruby '$reading' fixed '$part$okuri' -> '$match$okuri'")
+                        match.toCharArray().copyInto(chars, s)
+                        break@fixRun
+                    }
+                }
+            }
+        }
+        // A lone kanji-shaped katakana between kanji, or before の/が/を and similar, with no ruby to
+        // check against is still almost always the kanji (悪魔のカ -> 悪魔の力).
+        for (i in chars.indices) {
+            val kanji = UNRUBIED_LOOKALIKE_FIXES[chars[i]] ?: continue
+            val prev = chars.getOrNull(i - 1)
+            val next = chars.getOrNull(i + 1)
+            val prevKatakana = prev != null && prev in 'ァ'..'ヺ'
+            val nextKatakana = next != null && (next in 'ァ'..'ヺ' || next == 'ー')
+            if (prevKatakana || nextKatakana) continue
+            val nearKanji = (prev != null && isKanji(prev)) || (next != null && isKanji(next)) ||
+                prev == 'の' || prev == 'な'
+            if (nearKanji) chars[i] = kanji
+        }
+        return String(chars)
+    }
+
+    /** The う-row kana of the same row as [c] (わ -> う, か -> く, ま -> む), the godan dictionary ending. */
+    private fun uRowOf(c: Char): Char? {
+        val rows = listOf("わいうえお", "かきくけこ", "がぎぐげご", "さしすせそ", "たちつてと", "なにぬねの", "ばびぶべぼ", "まみむめも", "らりるれろ")
+        for (row in rows) if (c in row) return row[2]
+        return null
+    }
+
+    /** The ruby as read, then each version with one voicing mark added (のそ -> のぞ, はん -> ばん, ぱん). */
+    private fun rubyReadingVariants(reading: String): List<String> {
+        val out = linkedSetOf(reading)
+        for (i in reading.indices) {
+            val c = reading[i]
+            val voiced = mutableListOf<Char>()
+            if (c in "かきくけこさしすせそたちつてとはひふへほカキクケコサシスセソタチツテトハヒフヘホ") voiced.add(c + 1)
+            if (c in "はひふへほハヒフヘホ") voiced.add(c + 2)
+            for (v in voiced) out.add(reading.substring(0, i) + v + reading.substring(i + 1))
+        }
+        return out.toList()
     }
 
     private fun hammingDistance(a: String, b: String): Int {
@@ -579,12 +763,17 @@ object ImmersionOcrHelper {
             furiganaLines = emptyList()
         }
 
-        // Order text by manga reading order:
+        // Order lines by manga reading order:
         // - Vertical (縦書き): columns Right-to-Left, glyphs Top-to-Bottom
         // - Horizontal (横書き): lines Top-to-Bottom, glyphs Left-to-Right
-        // ML Kit often splits one column into several line fragments (for example at small kana
-        // like ゃ, which sit off-centre), so fragments are first merged into columns/rows by overlap.
-        // Sorting raw fragments by their centre instead scrambles text (なっちゃう -> にゃう…なっち).
+        // ML Kit often splits one column into several lines, and a piece that starts with small
+        // kana (ゃ, っ) sits a little to the right. Sorting pieces by centre alone then puts the end
+        // of a column before its start (なっちゃうん -> ゃうん + なっち), so pieces that share a
+        // column are grouped first and read top-down inside the group.
+        val orderedMain = groupIntoColumns(mainLines, isVertical).flatMap { column ->
+            if (isVertical) column.sortedBy { it.rect.top } else column.sortedBy { it.rect.left }
+        }
+
         val textBuilder = StringBuilder()
         val charBoxes = mutableListOf<OcrCharBox>()
         var unionLeft = Int.MAX_VALUE
@@ -592,11 +781,11 @@ object ImmersionOcrHelper {
         var unionRight = Int.MIN_VALUE
         var unionBottom = Int.MIN_VALUE
 
-        for (track in groupIntoReadingTracks(mainLines, isVertical)) {
+        for (line in orderedMain) {
             val orderedGlyphs = if (isVertical) {
-                track.sortedBy { it.rect.centerY() }
+                line.glyphs.sortedBy { it.rect.centerY() }
             } else {
-                track.sortedBy { it.rect.centerX() }
+                line.glyphs.sortedBy { it.rect.centerX() }
             }
             for (g in orderedGlyphs) {
                 val idx = textBuilder.length
@@ -622,7 +811,25 @@ object ImmersionOcrHelper {
             val reading = orderedFuri.map { it.ch }.joinToString("").trim()
             if (reading.isEmpty()) return@mapNotNull null
 
-            val anchorIdx = charBoxes.minByOrNull { cb ->
+            // Ruby sits to the RIGHT of its vertical column (above a horizontal line), so only text
+            // on that side can be its host. Taking the nearest character from either side let a
+            // ruby between two columns land on the wrong one (はら over 払 anchored on 今).
+            val hostSide = charBoxes.filter { cb ->
+                if (isVertical) cb.rect.centerX() < fl.rect.centerX() else cb.rect.centerY() > fl.rect.centerY()
+            }.ifEmpty { charBoxes }
+            // Of that side, only the closest column (row) hosts it; inside it the glyph whose span
+            // overlaps the ruby most is the one it annotates.
+            val nearestLine = if (isVertical) hostSide.maxOf { it.rect.centerX() } else hostSide.minOf { it.rect.centerY() }
+            val hostLine = hostSide.filter { cb ->
+                val c = if (isVertical) cb.rect.centerX() else cb.rect.centerY()
+                val size = if (isVertical) cb.rect.width() else cb.rect.height()
+                abs(c - nearestLine) <= max(size, 1) * 0.6f
+            }.ifEmpty { hostSide }
+            val overlapped = hostLine.maxByOrNull { cb ->
+                if (isVertical) min(cb.rect.bottom, fl.rect.bottom) - max(cb.rect.top, fl.rect.top)
+                else min(cb.rect.right, fl.rect.right) - max(cb.rect.left, fl.rect.left)
+            }
+            val anchorIdx = overlapped?.charIndex ?: hostLine.minByOrNull { cb ->
                 val dx = (cb.rect.centerX() - fl.rect.centerX()).toLong()
                 val dy = (cb.rect.centerY() - fl.rect.centerY()).toLong()
                 dx * dx + dy * dy
@@ -645,10 +852,6 @@ object ImmersionOcrHelper {
     }
 
     /**
-     * Merges line fragments that share a column (vertical) or row (horizontal) and returns the
-     * glyphs of each, in reading order: columns right-to-left, rows top-to-bottom.
-     */
-    /**
      * Turns Google Lens lines from a single-bubble crop into a [MangaOcrBubble] using the same
      * reading-order and furigana logic as ML Kit, ignoring the order Lens returned them in.
      */
@@ -657,7 +860,23 @@ object ImmersionOcrHelper {
         filterFurigana: Boolean,
         forceVertical: Boolean?,
     ): MangaOcrBubble? {
-        val rawLines = lines.mapNotNull { line ->
+        // Lens sometimes adds a phantom line read across the tops of several vertical columns
+        // (殺 + the top of the next column as 汁), which mixes two columns into one. A line that
+        // runs against the bubble's direction and crosses two or more real lines is dropped.
+        fun isVert(r: Rect) = r.height() > r.width() * 1.15f
+        fun isHoriz(r: Rect) = r.width() > r.height() * 1.15f
+        val verticalBubble = forceVertical ?: (lines.count { isVert(it.rect) } >= lines.count { isHoriz(it.rect) })
+        val kept = lines.filterNot { line ->
+            val against = if (verticalBubble) isHoriz(line.rect) else isVert(line.rect)
+            against && line.text.length >= 2 && lines.count { other ->
+                other !== line && (if (verticalBubble) isVert(other.rect) else isHoriz(other.rect)) &&
+                    Rect.intersects(other.rect, line.rect)
+            } >= 2
+        }.ifEmpty { lines }
+        if (kept.size != lines.size) {
+            Logger.log("MangaOCR: dropped Lens cross line(s) ${(lines - kept.toSet()).joinToString { "'${it.text}'" }}")
+        }
+        val rawLines = kept.mapNotNull { line ->
             val vertical = line.rect.height() > line.rect.width() * 1.15f
             val glyphs = mutableListOf<RawGlyph>()
             for (word in line.words) appendInterpolatedGlyphs(glyphs, word.text, word.rect, vertical)
@@ -667,33 +886,31 @@ object ImmersionOcrHelper {
         return assembleBubble(rawLines, filterFurigana, forceVertical)
     }
 
-    private fun groupIntoReadingTracks(lines: List<RawLine>, isVertical: Boolean): List<List<RawGlyph>> {
-        class Track(var start: Int, var end: Int, val glyphs: MutableList<RawGlyph>)
+    /**
+     * Groups line pieces that share one column (vertical) or one row (horizontal): pieces whose
+     * cross-axis ranges overlap by at least 40% of the narrower piece. Groups come back in reading
+     * order: right-to-left for vertical text, top-to-bottom for horizontal text.
+     */
+    private fun groupIntoColumns(lines: List<RawLine>, isVertical: Boolean): List<List<RawLine>> {
+        fun start(l: RawLine) = if (isVertical) l.rect.left else l.rect.top
+        fun end(l: RawLine) = if (isVertical) l.rect.right else l.rect.bottom
 
-        fun span(r: Rect) = if (isVertical) r.left to r.right else r.top to r.bottom
-        val tracks = mutableListOf<Track>()
-        val sorted = if (isVertical) {
-            lines.sortedByDescending { it.rect.width() }
-        } else {
-            lines.sortedByDescending { it.rect.height() }
-        }
+        val groups = mutableListOf<MutableList<RawLine>>()
+        val sorted = if (isVertical) lines.sortedByDescending { it.rect.centerX() } else lines.sortedBy { it.rect.centerY() }
         for (line in sorted) {
-            val (s, e) = span(line.rect)
-            val thickness = (e - s).coerceAtLeast(1)
-            val host = tracks.maxByOrNull { t -> min(e, t.end) - max(s, t.start) }
-            val overlap = host?.let { min(e, it.end) - max(s, it.start) } ?: 0
-            if (host != null && overlap >= min(thickness, host.end - host.start) * 0.5f) {
-                host.start = min(host.start, s)
-                host.end = max(host.end, e)
-                host.glyphs.addAll(line.glyphs)
-            } else {
-                tracks.add(Track(s, e, line.glyphs.toMutableList()))
+            val target = groups.firstOrNull { group ->
+                group.any { other ->
+                    val overlap = min(end(line), end(other)) - max(start(line), start(other))
+                    val narrower = min(end(line) - start(line), end(other) - start(other)).coerceAtLeast(1)
+                    overlap >= narrower * 0.4f
+                }
             }
+            if (target != null) target.add(line) else groups.add(mutableListOf(line))
         }
         return if (isVertical) {
-            tracks.sortedByDescending { it.start + it.end }.map { it.glyphs }
+            groups.sortedByDescending { g -> g.sumOf { it.rect.centerX() } / g.size }
         } else {
-            tracks.sortedBy { it.start + it.end }.map { it.glyphs }
+            groups.sortedBy { g -> g.sumOf { it.rect.centerY() } / g.size }
         }
     }
 
