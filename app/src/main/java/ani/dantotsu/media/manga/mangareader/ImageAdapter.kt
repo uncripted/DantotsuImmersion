@@ -149,8 +149,21 @@ open class ImageAdapter(
             parent.setTag(R.id.imgProgImageNoGestures, bitmap)
         }
 
-                imageView.visibility = View.VISIBLE
+        imageView.visibility = View.VISIBLE
         imageView.setImage(ImageSource.cachedBitmap(bitmap))
+
+        // Tag the view with its page key and trigger layout-aware background OCR using the
+        // exact rendered bitmap (zero duplicate downloads, works on Page 1 & all visible pages).
+        val pageKey = when (val item = items.getOrNull(position)) {
+            is ReaderItem.Page -> item.image.url.url
+            is ReaderItem.DualPage -> "${item.first.url.url}|${item.second?.url?.url.orEmpty()}"
+            else -> null
+        }
+        imageView.setTag(R.id.imgProgCover, pageKey)
+        imageView.setTag(R.id.imgProgImageNoGestures, bitmap)
+        if (!pageKey.isNullOrBlank()) {
+            activity.onMangaPageBitmapLoaded(pageKey, bitmap)
+        }
 
         val parentArea = sWidth * sHeight * 1f
         val bitmapArea = bitmap.width * bitmap.height * 1f

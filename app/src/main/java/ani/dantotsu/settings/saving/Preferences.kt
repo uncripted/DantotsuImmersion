@@ -393,6 +393,7 @@ enum class PrefName(val data: Pref) {
     ImmersionMangaAutoOcr(Pref(Location.General, Boolean::class, true)),
     ImmersionMangaSingleTapLookup(Pref(Location.General, Boolean::class, true)),
     ImmersionMangaAccidentalClickGuard(Pref(Location.General, Boolean::class, true)),
+    ImmersionMangaFuriganaFilter(Pref(Location.General, Boolean::class, true)),
     ImmersionAnkiDeck(Pref(Location.General, String::class, "")),
     ImmersionAnkiModel(Pref(Location.General, String::class, "")),
     ImmersionAnkiFieldMapping(Pref(Location.General, String::class, "")),

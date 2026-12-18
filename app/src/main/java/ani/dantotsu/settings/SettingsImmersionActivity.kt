@@ -136,6 +136,12 @@ object ImmersionScreen : SettingsScreen(
                 summary = R.string.immersion_manga_click_guard_desc,
                 icon = R.drawable.ic_shield,
             ),
+            switchRow(
+                key = PrefName.ImmersionMangaFuriganaFilter,
+                title = R.string.immersion_manga_furigana_filter,
+                summary = R.string.immersion_manga_furigana_filter_desc,
+                icon = R.drawable.ic_round_subtitles_24,
+            ),
         )),
         Section(R.string.immersion_section_anki, listOf(
             textPrefRow(

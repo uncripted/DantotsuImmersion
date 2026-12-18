@@ -1,8 +1,11 @@
 package ani.dantotsu.media.manga.mangareader
 
 import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.ui.unit.dp as composeDp
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
@@ -65,8 +68,13 @@ import com.google.android.material.slider.Slider
 import ani.dantotsu.GesturesListener
 import ani.dantotsu.NoPaddingArrayAdapter
 import ani.dantotsu.R
+import ani.dantotsu.immersion.AnkiDroidExporter
+import ani.dantotsu.immersion.CompactDictionaryPopup
+import ani.dantotsu.immersion.CompactPopupState
 import ani.dantotsu.immersion.DictionaryLookupSheet
+import ani.dantotsu.immersion.JapaneseLookupEngine
 import ani.dantotsu.immersion.MangaImmersionOcrCache
+import ani.dantotsu.immersion.MangaOcrTapHit
 import ani.dantotsu.connections.anilist.Anilist
 import ani.dantotsu.connections.crashlytics.CrashlyticsInterface
 import ani.dantotsu.connections.discord.Discord
@@ -279,6 +287,7 @@ class MangaReaderActivity : AppCompatActivity() {
         defaultSettings = loadReaderSettings("reader_settings") ?: defaultSettings
 
         setupOnBackPressed()
+        setupMangaImmersionPopupOverlay()
 
         controllerDuration = (PrefManager.getVal<Float>(PrefName.AnimationSpeed) * 200).toLong()
         hideSystemBars()
@@ -310,6 +319,10 @@ class MangaReaderActivity : AppCompatActivity() {
 
     private fun setupOnBackPressed() {
         onBackPressedDispatcher.addCallback(this) {
+            if (activeMangaPopupState.value != null) {
+                dismissMangaPopup()
+                return@addCallback
+            }
             // with a remote, Back first puts the controls away
             if (isContVisible && !window.decorView.isInTouchMode) handleController(false) else leaveReader()
         }
@@ -523,10 +536,6 @@ class MangaReaderActivity : AppCompatActivity() {
             ReaderSettingsDialogFragment.newInstance().show(supportFragmentManager, "settings")
         }
 
-        binding.mangaReaderTranslate.setSafeOnClickListener {
-            handlePageTranslation()
-        }
-
         binding.autoScrollPlayPause.setOnClickListener {
             val isRunning = autoScrollHelper.toggle()
             binding.autoScrollPlayPause.setImageResource(
@@ -568,57 +577,6 @@ class MangaReaderActivity : AppCompatActivity() {
             } else {
                 snackString(getString(R.string.first_chapter))
             }
-        }
-    }
-
-    private fun handlePageTranslation() {
-        if (!::chapter.isInitialized) return
-        val chapImages = if (directionPagedBT) {
-            chapter.images().reversed()
-        } else {
-            chapter.images()
-        }
-        val pageIndex = (currentChapterPage.toInt() - 1).coerceIn(0, (chapImages.size - 1).coerceAtLeast(0))
-        val currentImage = chapImages.getOrNull(pageIndex)
-        if (currentImage != null) {
-            snackString(getString(R.string.translating_page))
-            scope.launch(Dispatchers.IO) {
-                val loadedBitmap = loadBitmap(currentImage.url, emptyList<BitmapTransformation>())
-                if (loadedBitmap != null) {
-                    val softwareBitmap = if (loadedBitmap.config == Bitmap.Config.HARDWARE) {
-                        loadedBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                    } else {
-                        loadedBitmap
-                    }
-                    withContext(Dispatchers.Main) {
-                        if (PrefManager.getVal<Boolean>(PrefName.ImmersionMangaSingleTapLookup)) {
-                            scope.launch(Dispatchers.IO) {
-                                val ocr = immersionOcrCache.getOrRecognize(currentImage.url.url, softwareBitmap)
-                                val combined = ocr.blocks.joinToString(" ") { it.text }.trim()
-                                withContext(Dispatchers.Main) {
-                                    if (combined.isNotBlank()) {
-                                        val title = "${media.userPreferredName} Ch ${chapter.number}"
-                                        DictionaryLookupSheet.newInstance(combined, sourceTitle = title)
-                                            .show(supportFragmentManager, "DictionaryLookupSheet")
-                                    } else {
-                                        ani.dantotsu.media.manga.mangareader.ocr.OcrTranslationBottomSheet.newInstance(softwareBitmap)
-                                            .show(supportFragmentManager, "ocr_translate")
-                                    }
-                                }
-                            }
-                        } else {
-                            ani.dantotsu.media.manga.mangareader.ocr.OcrTranslationBottomSheet.newInstance(softwareBitmap)
-                                .show(supportFragmentManager, "ocr_translate")
-                        }
-                    }
-                } else {
-                    withContext(Dispatchers.Main) {
-                        snackString(getString(R.string.error_loading_data, "page image"))
-                    }
-                }
-            }
-        } else {
-            snackString(getString(R.string.error_loading_data, "current page"))
         }
     }
 
@@ -991,7 +949,7 @@ class MangaReaderActivity : AppCompatActivity() {
             }
 
             override fun onSingleClick(event: MotionEvent) {
-                handleController()
+                handleController(event = event)
             }
         })
     }
@@ -1054,8 +1012,22 @@ class MangaReaderActivity : AppCompatActivity() {
         }.takeIf { it != RecyclerView.NO_POSITION } ?: manager.findFirstVisibleItemPosition()
     }
 
+    private var isRecyclerScrolling = false
+    private var lastScrollEndedAtMs = 0L
+
     private fun createRecyclerScrollListener(manager: PreloadLinearLayoutManager): RecyclerView.OnScrollListener {
         return object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                if (newState != RecyclerView.SCROLL_STATE_IDLE) {
+                    isRecyclerScrolling = true
+                    if (activeMangaPopupState.value != null) dismissMangaPopup()
+                } else {
+                    isRecyclerScrolling = false
+                    lastScrollEndedAtMs = android.os.SystemClock.uptimeMillis()
+                }
+                super.onScrollStateChanged(recyclerView, newState)
+            }
+
             override fun onScrolled(v: RecyclerView, dx: Int, dy: Int) {
                 checkRecyclerEdgeScroll(v)
                 val visiblePos = resolveRecyclerVisiblePosition(manager)
@@ -1521,59 +1493,275 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private val immersionOcrCache = MangaImmersionOcrCache()
+    private val activeMangaPopupState = androidx.compose.runtime.mutableStateOf<CompactPopupState?>(null)
+    private val mangaPopupAtTop = androidx.compose.runtime.mutableStateOf(false)
+    private var lastMangaTapHit: MangaOcrTapHit? = null
 
-    private fun currentPageImageUrl(): String? {
-        if (!::chapter.isInitialized) return null
-        val chapImages = if (directionPagedBT) chapter.images().reversed() else chapter.images()
-        val pageIndex = (currentChapterPage.toInt() - 1).coerceIn(0, (chapImages.size - 1).coerceAtLeast(0))
-        return chapImages.getOrNull(pageIndex)?.url?.url
-    }
-
-    private fun prefetchImmersionOcrForCurrentPage() {
-        if (!PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAutoOcr)) return
-        if (!::chapter.isInitialized) return
-        val chapImages = if (directionPagedBT) chapter.images().reversed() else chapter.images()
-        val pageIndex = (currentChapterPage.toInt() - 1).coerceIn(0, (chapImages.size - 1).coerceAtLeast(0))
-        val currentImage = chapImages.getOrNull(pageIndex) ?: return
-        val cacheKey = currentImage.url.url
-        if (immersionOcrCache.get(cacheKey) != null) return
-        scope.launch(Dispatchers.IO) {
-            try {
-                val loadedBitmap = loadBitmap(currentImage.url, emptyList<BitmapTransformation>()) ?: return@launch
-                val softwareBitmap = if (loadedBitmap.config == Bitmap.Config.HARDWARE) {
-                    loadedBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                } else {
-                    loadedBitmap
+    private fun setupMangaImmersionPopupOverlay() {
+        binding.mangaReaderPopupOverlay.setContent {
+            ani.dantotsu.ui.theme.DantotsuTheme {
+                val popup = activeMangaPopupState.value
+                val atTop = mangaPopupAtTop.value
+                if (popup != null) {
+                    androidx.compose.foundation.layout.Box(
+                        modifier = androidx.compose.ui.Modifier
+                            .fillMaxSize()
+                            .clickable(
+                                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                indication = null,
+                                onClick = { dismissMangaPopup() },
+                            )
+                            .padding(
+                                top = if (atTop) 44.composeDp else 12.composeDp,
+                                bottom = if (atTop) 12.composeDp else 28.composeDp,
+                            ),
+                        contentAlignment = if (atTop) {
+                            androidx.compose.ui.Alignment.TopCenter
+                        } else {
+                            androidx.compose.ui.Alignment.BottomCenter
+                        },
+                    ) {
+                        CompactDictionaryPopup(
+                            state = popup,
+                            onDismiss = { dismissMangaPopup() },
+                            onOpenFullSheet = {
+                                dismissMangaPopup()
+                                DictionaryLookupSheet.newInstance(
+                                    sentence = popup.sentence,
+                                    startOffset = popup.startOffset,
+                                    endOffset = popup.endOffset,
+                                    sourceTitle = popup.sourceTitle,
+                                    clipWindow = popup.clipWindow,
+                                    screenshotPath = popup.screenshotPath,
+                                ).show(supportFragmentManager, "DictionaryLookupSheet")
+                            },
+                            onNotify = { msg -> snackString(msg, this@MangaReaderActivity) },
+                            onSelectToken = { start, end ->
+                                val baseHit = lastMangaTapHit
+                                activeMangaPopupState.value = popup.copy(
+                                    sentence = baseHit?.bubble?.mainText ?: popup.sentence,
+                                    startOffset = start,
+                                    endOffset = end,
+                                    isFuriganaLookup = false,
+                                )
+                            },
+                            onSelectFurigana = { reading ->
+                                val tokens = JapaneseLookupEngine.tokenize(this@MangaReaderActivity, reading)
+                                val first = tokens.firstOrNull { it.isWord }
+                                activeMangaPopupState.value = popup.copy(
+                                    sentence = reading,
+                                    startOffset = first?.start ?: 0,
+                                    endOffset = first?.end ?: reading.length,
+                                    isFuriganaLookup = true,
+                                )
+                            },
+                        )
+                    }
                 }
-                immersionOcrCache.getOrRecognize(cacheKey, softwareBitmap)
-            } catch (_: Exception) {
-                // Silent background prefetch.
             }
         }
     }
 
+    private fun dismissMangaPopup() {
+        activeMangaPopupState.value = null
+        binding.mangaReaderPopupOverlay.visibility = View.GONE
+    }
+
+    fun onImmersionOcrSettingsChanged() {
+        dismissMangaPopup()
+        immersionOcrCache.clear()
+        // Immediately re-OCR all currently visible page views with the updated settings.
+        if (!PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAutoOcr) ||
+            !PrefManager.getVal<Boolean>(PrefName.ImmersionMangaSingleTapLookup)
+        ) return
+        for (pageView in collectVisiblePageImageViews()) {
+            val key = pageView.getTag(R.id.imgProgCover) as? String ?: continue
+            val bmp = (pageView.getTag(R.id.imgProgImageNoGestures) as? Bitmap)
+                ?: (pageView.parent as? View)?.getTag(R.id.imgProgImageNoGestures) as? Bitmap
+                ?: continue
+            if (!bmp.isRecycled) onMangaPageBitmapLoaded(key, bmp)
+        }
+    }
+
+    /**
+     * Triggered immediately by [ImageAdapter] when a manga page finishes decoding.
+     * Reuses the already-decoded bitmap (zero extra downloads) to populate the layout-aware,
+     * furigana-aware OCR cache so single-tap lookups are instant on Page 1 & all visible pages.
+     */
+    fun onMangaPageBitmapLoaded(pageKey: String, bitmap: Bitmap) {
+        if (!PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAutoOcr) ||
+            !PrefManager.getVal<Boolean>(PrefName.ImmersionMangaSingleTapLookup)
+        ) return
+        val filterFurigana = PrefManager.getVal<Boolean>(PrefName.ImmersionMangaFuriganaFilter)
+        if (immersionOcrCache.get(pageKey, filterFurigana) != null) return
+        if (bitmap.isRecycled) return
+
+        scope.launch(Dispatchers.IO) {
+            var copiedBitmap: Bitmap? = null
+            try {
+                if (bitmap.isRecycled) return@launch
+                // ML Kit InputImage.fromBitmap requires ARGB_8888 (MangaCache decodes RGB_565).
+                val ocrBitmap = if (bitmap.config != Bitmap.Config.ARGB_8888) {
+                    bitmap.copy(Bitmap.Config.ARGB_8888, false).also { copiedBitmap = it }
+                } else {
+                    bitmap
+                }
+                val res = immersionOcrCache.getOrRecognize(pageKey, ocrBitmap, filterFurigana)
+                val furiCount = res.bubbles.sumOf { it.furigana.size }
+                ani.dantotsu.util.Logger.log(
+                    "MangaOCR: cached ${res.bubbles.size} bubble(s), $furiCount furigana (${res.imageWidth}x${res.imageHeight}) for ${pageKey.takeLast(40)}"
+                )
+            } catch (e: Throwable) {
+                ani.dantotsu.util.Logger.log("MangaOCR: recognition failed: ${e.javaClass.simpleName}: ${e.message}")
+            } finally {
+                copiedBitmap?.let { if (!it.isRecycled) it.recycle() }
+            }
+        }
+    }
+
+    private fun prefetchImmersionOcrForCurrentPage() {
+        // Pages are OCR'd directly via onMangaPageBitmapLoaded when decoded by ImageAdapter.
+    }
+
+    private fun collectVisiblePageImageViews(): List<SubsamplingScaleImageView> {
+        val out = mutableListOf<SubsamplingScaleImageView>()
+        fun collectFrom(group: ViewGroup?) {
+            if (group == null || group.visibility != View.VISIBLE) return
+            for (i in 0 until group.childCount) {
+                val child = group.getChildAt(i) ?: continue
+                if (child is SubsamplingScaleImageView && child.visibility == View.VISIBLE) {
+                    out.add(child)
+                } else if (child is ViewGroup) {
+                    collectFrom(child)
+                }
+            }
+        }
+        if (defaultSettings.layout == PAGED) {
+            collectFrom(binding.mangaReaderPager)
+        } else {
+            collectFrom(binding.mangaReaderRecycler)
+        }
+        return out
+    }
+
+    private fun findTappedPageImageView(rawX: Float, rawY: Float): Triple<SubsamplingScaleImageView, Float, Float>? {
+        val loc = IntArray(2)
+        for (iv in collectVisiblePageImageViews()) {
+            if (!iv.isReady) continue
+            iv.getLocationOnScreen(loc)
+            val left = loc[0].toFloat()
+            val top = loc[1].toFloat()
+            val right = left + iv.width
+            val bottom = top + iv.height
+            if (rawX in left..right && rawY in top..bottom) {
+                return Triple(iv, rawX - left, rawY - top)
+            }
+        }
+        return null
+    }
+
     private fun trySingleTapImmersionLookup(event: MotionEvent?): Boolean {
+        if (activeMangaPopupState.value != null) {
+            dismissMangaPopup()
+            return true
+        }
         if (event == null || isContVisible) return false
         if (!PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAutoOcr) ||
             !PrefManager.getVal<Boolean>(PrefName.ImmersionMangaSingleTapLookup)
         ) return false
+
+        // Accidental-click protection: ignore taps while scrolling or immediately after a fling.
+        if (isRecyclerScrolling ||
+            (android.os.SystemClock.uptimeMillis() - lastScrollEndedAtMs) < 220L
+        ) return false
+
         val root = binding.root
         val viewW = root.width.toFloat()
         val viewH = root.height.toFloat()
         if (viewW <= 0f || viewH <= 0f) return false
 
-        // Accidental-click protection: keep left/right 22% edge zones strictly for page turning.
-        if (PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAccidentalClickGuard)) {
+        // In paged mode with accidental-click guard on, reserve outer 16% edges for page turns.
+        if (defaultSettings.layout == PAGED &&
+            PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAccidentalClickGuard)
+        ) {
             val relX = event.rawX / viewW
-            if (relX < 0.22f || relX > 0.78f) return false
+            if (relX < 0.16f || relX > 0.84f) return false
         }
 
-        val url = currentPageImageUrl() ?: return false
-        val ocrResult = immersionOcrCache.get(url) ?: return false
-        val hit = immersionOcrCache.hitTestBlock(ocrResult, event.rawX, event.rawY, viewW, viewH) ?: return false
-        val title = if (::chapter.isInitialized) "${media.userPreferredName} Ch ${chapter.number}" else media.userPreferredName
-        DictionaryLookupSheet.newInstance(hit.text, sourceTitle = title)
-            .show(supportFragmentManager, "DictionaryLookupSheet")
+        val (imageView, localX, localY) = findTappedPageImageView(event.rawX, event.rawY) ?: return false
+        val pageKey = imageView.getTag(R.id.imgProgCover) as? String ?: return false
+        val filterFurigana = PrefManager.getVal<Boolean>(PrefName.ImmersionMangaFuriganaFilter)
+        val ocrResult = immersionOcrCache.get(pageKey, filterFurigana) ?: return false
+
+        val srcPoint = imageView.viewToSourceCoord(localX, localY)
+        val srcX = srcPoint?.x ?: ((localX / imageView.width.coerceAtLeast(1)) * ocrResult.imageWidth)
+        val srcY = srcPoint?.y ?: ((localY / imageView.height.coerceAtLeast(1)) * ocrResult.imageHeight)
+
+        val hit = immersionOcrCache.hitTestSourcePoint(this, ocrResult, srcX, srcY) ?: return false
+
+        ani.dantotsu.util.Logger.log(
+            "MangaOCR: tap hit '${hit.sentence.substring(hit.startOffset, hit.endOffset)}' in '${hit.sentence}' (furi=${hit.isFuriganaHit}, rubies=${hit.furiganaReadings})"
+        )
+
+        lastMangaTapHit = hit
+        val title = if (::chapter.isInitialized) {
+            "${media.userPreferredName} Ch ${chapter.number}"
+        } else {
+            media.userPreferredName
+        }
+
+        // Capture a clean panel crop around the tapped bubble for 1-tap Anki mining.
+        val pageBitmap = (imageView.getTag(R.id.imgProgImageNoGestures) as? Bitmap)
+            ?: (imageView.parent as? View)?.getTag(R.id.imgProgImageNoGestures) as? Bitmap
+        val screenshotPath = if (pageBitmap != null && !pageBitmap.isRecycled) {
+            val pad = (pageBitmap.width * 0.12f).toInt().coerceAtLeast(60)
+            val cropLeft = (hit.bubble.boundingBox.left - pad).coerceIn(0, (pageBitmap.width - 1).coerceAtLeast(0))
+            val cropTop = (hit.bubble.boundingBox.top - pad).coerceIn(0, (pageBitmap.height - 1).coerceAtLeast(0))
+            val cropRight = (hit.bubble.boundingBox.right + pad).coerceIn(cropLeft + 1, pageBitmap.width)
+            val cropBottom = (hit.bubble.boundingBox.bottom + pad).coerceIn(cropTop + 1, pageBitmap.height)
+            runCatching {
+                val cropped = Bitmap.createBitmap(
+                    pageBitmap,
+                    cropLeft,
+                    cropTop,
+                    (cropRight - cropLeft).coerceAtLeast(1),
+                    (cropBottom - cropTop).coerceAtLeast(1),
+                )
+                try {
+                    AnkiDroidExporter.saveScreenshot(this, cropped)
+                } finally {
+                    if (cropped !== pageBitmap) cropped.recycle()
+                }
+            }.getOrNull()
+        } else null
+
+        val popupStyle = PrefManager.getVal<Int>(PrefName.ImmersionPopupStyle)
+        if (popupStyle == 0) {
+            // Position compact Yomitan popup opposite the tapped speech bubble so the text stays visible.
+            mangaPopupAtTop.value = event.rawY > viewH * 0.52f
+            activeMangaPopupState.value = CompactPopupState(
+                sentence = hit.sentence,
+                startOffset = hit.startOffset,
+                endOffset = hit.endOffset,
+                sourceTitle = title,
+                clipWindow = "p.${currentChapterPage}",
+                screenshotPath = screenshotPath,
+                resumeOnDismiss = false,
+                bubbleTokens = hit.bubbleTokens,
+                furiganaReadings = hit.furiganaReadings,
+                isFuriganaLookup = hit.isFuriganaHit,
+            )
+            binding.mangaReaderPopupOverlay.visibility = View.VISIBLE
+        } else {
+            DictionaryLookupSheet.newInstance(
+                sentence = hit.sentence,
+                startOffset = hit.startOffset,
+                endOffset = hit.endOffset,
+                sourceTitle = title,
+                clipWindow = "p.${currentChapterPage}",
+                screenshotPath = screenshotPath,
+            ).show(supportFragmentManager, "DictionaryLookupSheet")
+        }
         return true
     }
 

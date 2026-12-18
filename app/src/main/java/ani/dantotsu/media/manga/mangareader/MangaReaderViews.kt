@@ -161,7 +161,6 @@ class MangaReaderViews(private val context: Context) {
         visibility = View.GONE
         layoutParams = LinearLayout.LayoutParams(wrap, dp(48))
     }
-    val mangaReaderTranslate = iconButton(R.drawable.ic_round_translate_24, fit = true)
     val mangaReaderSettings = iconButton(R.drawable.ic_round_settings_24, fit = true)
     val mangaReaderSource = TextView(context).apply {
         typeface = font(R.font.poppins_bold)
@@ -197,7 +196,6 @@ class MangaReaderViews(private val context: Context) {
                     LinearLayout(context).apply {
                         orientation = LinearLayout.HORIZONTAL
                         addView(mangaReaderDownload)
-                        addView(mangaReaderTranslate)
                         addView(mangaReaderSettings)
                     },
                     LinearLayout.LayoutParams(wrap, wrap)
@@ -350,6 +348,11 @@ class MangaReaderViews(private val context: Context) {
         layoutParams = FrameLayout.LayoutParams(match, match)
     }
 
+    val mangaReaderPopupOverlay = androidx.compose.ui.platform.ComposeView(context).apply {
+        visibility = View.GONE
+        layoutParams = FrameLayout.LayoutParams(match, match)
+    }
+
     val root = FrameLayout(context).apply {
         layoutParams = ViewGroup.LayoutParams(match, match)
         addView(mangaReaderSwipy)
@@ -360,6 +363,7 @@ class MangaReaderViews(private val context: Context) {
         addView(mangaReaderCont)
         addView(mangaReaderPageNumber)
         addView(mangaReaderAutoScrollPlayBar)
+        addView(mangaReaderPopupOverlay)
         addView(mangaReaderEInkOverlay)
     }
 }

@@ -1860,4 +1860,8 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="immersion_verified_sources_desc">Quick-install curated working extensions from your configured repos</string>
     <string name="immersion_verified_sources_empty">Add an anime or manga extension repo first, or run Test all on installed extensions.</string>
     <string name="source_not_found_hint">Nothing found on this source — switch source or tap Wrong Title.</string>
+    <string name="immersion_manga_furigana_filter">Separate furigana from main text</string>
+    <string name="immersion_manga_furigana_filter_desc">Keep ruby kana out of main bubble tokenization while allowing separate furigana lookup</string>
+    <string name="reader_onclick_ocr">On-click Japanese OCR</string>
+    <string name="reader_furigana_filter">Filter furigana from main text</string>
 </resources>

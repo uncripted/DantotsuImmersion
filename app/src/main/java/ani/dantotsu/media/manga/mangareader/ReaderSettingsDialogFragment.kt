@@ -247,6 +247,28 @@ class ReaderSettingsDialogFragment : ComposeBottomSheetFragment() {
         SwitchLine(stringResource(R.string.image_long_clicking), R.drawable.ic_round_touch_app_24, longClick) {
             longClick = it; settings.longClickImage = it; activity.applySettings()
         }
+        var onClickOcr by remember {
+            mutableStateOf(
+                PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAutoOcr) &&
+                    PrefManager.getVal<Boolean>(PrefName.ImmersionMangaSingleTapLookup)
+            )
+        }
+        var furiganaFilter by remember {
+            mutableStateOf(PrefManager.getVal<Boolean>(PrefName.ImmersionMangaFuriganaFilter))
+        }
+        SwitchLine(stringResource(R.string.reader_onclick_ocr), R.drawable.ic_round_translate_24, onClickOcr) {
+            onClickOcr = it
+            PrefManager.setVal(PrefName.ImmersionMangaSingleTapLookup, it)
+            if (it) PrefManager.setVal(PrefName.ImmersionMangaAutoOcr, true)
+            activity.onImmersionOcrSettingsChanged()
+        }
+        if (onClickOcr) {
+            SwitchLine(stringResource(R.string.reader_furigana_filter), R.drawable.ic_round_subtitles_24, furiganaFilter) {
+                furiganaFilter = it
+                PrefManager.setVal(PrefName.ImmersionMangaFuriganaFilter, it)
+                activity.onImmersionOcrSettingsChanged()
+            }
+        }
     }
 
     @Composable

@@ -2,6 +2,7 @@ package ani.dantotsu.immersion
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -243,11 +245,14 @@ data class CompactPopupState(
     val clipWindow: String?,
     val screenshotPath: String?,
     val resumeOnDismiss: Boolean,
+    val bubbleTokens: List<SubtitleToken> = emptyList(),
+    val furiganaReadings: List<String> = emptyList(),
+    val isFuriganaLookup: Boolean = false,
 )
 
 /**
- * Yomitan-style compact floating dictionary popup anchored directly above the subtitle on the
- * video player — leaves the video visible instead of taking over the whole screen.
+ * Yomitan-style compact floating dictionary popup anchored directly above/below subtitles or
+ * tapped manga bubbles — leaves the media visible instead of taking over the whole screen.
  */
 @Composable
 fun CompactDictionaryPopup(
@@ -255,6 +260,8 @@ fun CompactDictionaryPopup(
     onDismiss: () -> Unit,
     onOpenFullSheet: () -> Unit,
     onNotify: (String) -> Unit,
+    onSelectToken: ((start: Int, end: Int) -> Unit)? = null,
+    onSelectFurigana: ((reading: String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -306,7 +313,7 @@ fun CompactDictionaryPopup(
                     matches.firstOrNull()?.term ?: "Lookup"
                 }
                 Text(
-                    text = headText,
+                    text = if (state.isFuriganaLookup) "ルビ · $headText" else headText,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary,
@@ -324,6 +331,76 @@ fun CompactDictionaryPopup(
                         onClick = onDismiss,
                     ) {
                         Text("✕", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            // Layout-aware manga bubble token strip for 1-tap switching to neighboring words.
+            if (state.bubbleTokens.isNotEmpty() && onSelectToken != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    state.bubbleTokens.forEach { tok ->
+                        val selected = !state.isFuriganaLookup &&
+                            tok.start == state.startOffset && tok.end == state.endOffset
+                        val bg = when {
+                            selected -> MaterialTheme.colorScheme.primaryContainer
+                            tok.isWord -> MaterialTheme.colorScheme.surfaceContainerHigh
+                            else -> Color.Transparent
+                        }
+                        val fg = when {
+                            selected -> MaterialTheme.colorScheme.onPrimaryContainer
+                            tok.isWord -> MaterialTheme.colorScheme.onSurface
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Text(
+                            text = tok.text,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            color = fg,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(bg)
+                                .let { m ->
+                                    if (tok.isWord) m.clickable { onSelectToken(tok.start, tok.end) } else m
+                                }
+                                .padding(horizontal = if (tok.isWord) 6.dp else 2.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+
+            // Separated furigana pills: kept out of main tokenization, independently lookupable.
+            if (state.furiganaReadings.isNotEmpty() && onSelectFurigana != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "ルビ",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    state.furiganaReadings.forEach { reading ->
+                        val active = state.isFuriganaLookup && state.sentence == reading
+                        BadgePill(
+                            text = reading,
+                            bg = if (active) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
+                            fg = if (active) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onTertiaryContainer,
+                            onClick = { onSelectFurigana(reading) },
+                        )
                     }
                 }
             }

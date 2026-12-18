@@ -113,28 +113,40 @@ abstract class GesturesListener : GestureDetector.SimpleOnGestureListener() {
         return super.onScroll(e1, e2, distanceX, distanceY)
     }
 
-    private fun processSingleClickEvent(e: MotionEvent) {
+    private var pendingEventCopy: MotionEvent? = null
+
+    private fun clearPendingSingleClick() {
         pendingRunnable?.let { handler.removeCallbacks(it) }
+        pendingRunnable = null
+        pendingEventCopy?.recycle()
+        pendingEventCopy = null
+    }
+
+    private fun processSingleClickEvent(e: MotionEvent) {
+        clearPendingSingleClick()
+        // Copy MotionEvent before Android recycles the original event after onTouchEvent returns.
+        val copy = MotionEvent.obtain(e)
+        pendingEventCopy = copy
         val runnable = Runnable {
-            onSingleClick(e)
+            pendingRunnable = null
+            pendingEventCopy = null
+            try {
+                onSingleClick(copy)
+            } finally {
+                copy.recycle()
+            }
         }
         pendingRunnable = runnable
         handler.postDelayed(runnable, delay)
     }
 
     private fun processDoubleClickEvent(e: MotionEvent) {
-        pendingRunnable?.let {
-            handler.removeCallbacks(it)
-            pendingRunnable = null
-        }
+        clearPendingSingleClick()
         onDoubleClick(e)
     }
 
     private fun processLongClickEvent(e: MotionEvent) {
-        pendingRunnable?.let {
-            handler.removeCallbacks(it)
-            pendingRunnable = null
-        }
+        clearPendingSingleClick()
         onLongClick(e)
     }
 
