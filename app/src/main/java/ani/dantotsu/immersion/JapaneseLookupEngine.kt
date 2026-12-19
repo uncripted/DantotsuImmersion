@@ -161,9 +161,32 @@ object JapaneseLookupEngine {
             val particleBeforeWord = ch in standaloneParticles && i + 1 < n &&
                 (isKatakana(sentence[i + 1]) || isKanji(sentence[i + 1]))
 
+            // A katakana run is one word (a name or loanword such as エーラ) unless the dictionary
+            // knows a longer span from here: a shorter hit (エー) would split the name.
+            val katakanaRun = if (isKatakana(ch) && ch != 'ー') heuristicTokenEnd(sentence, i) - i else 0
+
             if (hasDict) {
-                val matchedLen = findLongestDictionarySpan(store, sentence, i)
+                val spans = dictionarySpans(store, sentence, i)
+                val match = chooseSpan(store, sentence, i, spans, if (particleBeforeWord) 3 else 2)
+                val matchedLen = match.length
+                if (katakanaRun > 1 && matchedLen < katakanaRun) {
+                    tokens.add(SubtitleToken(sentence.substring(i, i + katakanaRun), i, i + katakanaRun, isWord = true))
+                    i += katakanaRun
+                    continue
+                }
                 if (matchedLen >= (if (particleBeforeWord) 3 else 2)) {
+                    // Greedy matching swallows the first kana of the next word (な+もの read as なも,
+                    // も+しれません as もし). When a word starting one kana later runs past this match,
+                    // or reaches as far while this one only matched a reading, this kana stands alone
+                    // and the next word stays whole.
+                    if (isHiragana(ch) && i + 1 < n) {
+                        val nextLen = findLongestDictionarySpan(store, sentence, i + 1)
+                        if (nextLen >= 2 && (nextLen > matchedLen || (nextLen == matchedLen && !match.byTerm))) {
+                            tokens.add(SubtitleToken(ch.toString(), i, i + 1, isWord = true))
+                            i++
+                            continue
+                        }
+                    }
                     tokens.add(SubtitleToken(sentence.substring(i, i + matchedLen), i, i + matchedLen, isWord = true))
                     i += matchedLen
                     continue
@@ -207,7 +230,7 @@ object JapaneseLookupEngine {
         // character, so its later characters can still be looked up on their own.
         val store = YomitanDictionaryStore.getInstance(context)
         val hasDict = store.hasEnabledDictionaries()
-        if (!hasDict || findLongestDictionarySpan(store, sentence, token.start) == token.end - token.start) {
+        if (!hasDict || dictionarySpans(store, sentence, token.start).any { it.length == token.end - token.start }) {
             return token.start to token.end
         }
         val dictLen = findLongestDictionarySpan(store, sentence, safeIdx)
@@ -241,9 +264,52 @@ object JapaneseLookupEngine {
     fun lookupAtOffset(context: Context, sentence: String, offset: Int): List<LookupMatch> =
         lookupTokenOrOffset(context, sentence, offset, null)
 
-    private fun findLongestDictionarySpan(store: YomitanDictionaryStore, sentence: String, start: Int): Int {
+    /**
+     * Picks which dictionary span at [start] becomes the token. The longest one can end inside the next
+     * word (なんだか + ら where the line says なんだ + から): when it ends before more kana, a shorter
+     * span is taken if it and the word after it cover more of the line.
+     */
+    private fun chooseSpan(
+        store: YomitanDictionaryStore,
+        sentence: String,
+        start: Int,
+        spans: List<DictSpan>,
+        minLength: Int,
+    ): DictSpan {
+        val usable = spans.filter { it.length >= minLength }
+        val longest = usable.firstOrNull() ?: return spans.firstOrNull() ?: DictSpan(0, false)
+        val endsBeforeKana = start + longest.length < sentence.length && isHiragana(sentence[start + longest.length])
+        if (usable.size < 2 || !endsBeforeKana) return longest
+        fun coverage(span: DictSpan): Int {
+            val next = start + span.length
+            val nextLen = if (next < sentence.length) findLongestDictionarySpan(store, sentence, next) else 0
+            return span.length + (if (nextLen >= 2) nextLen else 0)
+        }
+        var best = longest
+        var bestCoverage = coverage(longest)
+        for (span in usable.drop(1).take(3)) {
+            val c = coverage(span)
+            if (c > bestCoverage) {
+                best = span
+                bestCoverage = c
+            }
+        }
+        return best
+    }
+
+    private fun findLongestDictionarySpan(store: YomitanDictionaryStore, sentence: String, start: Int): Int =
+        dictionarySpan(store, sentence, start).length
+
+    /** A dictionary match: its [length] (0 for none), and whether it matched a written form rather than only a reading. */
+    private data class DictSpan(val length: Int, val byTerm: Boolean)
+
+    private fun dictionarySpan(store: YomitanDictionaryStore, sentence: String, start: Int): DictSpan =
+        dictionarySpans(store, sentence, start).firstOrNull() ?: DictSpan(0, false)
+
+    /** Every span from [start] the dictionary accepts, longest first. */
+    private fun dictionarySpans(store: YomitanDictionaryStore, sentence: String, start: Int): List<DictSpan> {
         val maxLen = minOf(10, sentence.length - start)
-        if (maxLen < 2) return 0
+        if (maxLen < 2) return emptyList()
         val candidates = LinkedHashMap<Int, Set<String>>()
         val allForms = LinkedHashSet<String>()
         for (len in maxLen downTo 2) {
@@ -255,25 +321,29 @@ object JapaneseLookupEngine {
             candidates[len] = forms
             allForms.addAll(forms)
         }
-        if (allForms.isEmpty()) return 0
+        if (allForms.isEmpty()) return emptyList()
         val hits = store.lookupExact(allForms, limit = 200)
-        if (hits.isEmpty()) return 0
+        if (hits.isEmpty()) return emptyList()
         val termSet = HashSet<String>(hits.size)
         val readingSet = HashSet<String>(hits.size)
         for (h in hits) {
             termSet.add(h.term)
             if (h.reading.isNotBlank()) readingSet.add(h.reading)
         }
+        val spans = mutableListOf<DictSpan>()
         for ((len, forms) in candidates) {
-            if (forms.any { it in termSet }) return len
+            if (forms.any { it in termSet }) {
+                spans.add(DictSpan(len, true))
+                continue
+            }
             // Matching a word only by its reading is what glued kana across word boundaries into
             // tokens that are not words (a particle plus the next word read as some kanji word).
             // Accept it only for kana that neither holds kanji nor starts with a particle.
             val sub = sentence.substring(start, start + len)
             val readingOk = sub.none { isKanji(it) } && sub.first() !in caseParticles
-            if (readingOk && forms.any { it in readingSet }) return len
+            if (readingOk && forms.any { it in readingSet }) spans.add(DictSpan(len, false))
         }
-        return 0
+        return spans
     }
 
     private fun heuristicTokenEnd(sentence: String, start: Int): Int {
