@@ -941,7 +941,8 @@ class PlayerSubtitleManager(
         }
         val userLabel = pendingSubtitleLabel
         val userUrl = pendingSubtitleUrl
-        if (userLabel == null && userUrl == null && (autoSelectSuppressed || !PrefManager.getVal<Boolean>(PrefName.Subtitles))) {
+        // initialSubtitleLabel is only set when subtitles are wanted for this show (see MpvPlayerActivity).
+        if (userLabel == null && userUrl == null && autoSelectSuppressed) {
             return
         }
         val pendingLabel = userLabel ?: initialSubtitleLabel

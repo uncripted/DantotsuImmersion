@@ -771,7 +771,9 @@ class SubtitleDialogFragment : ComposeBottomSheetFragment() {
 
             card.onClick = {
                 episode.selectedSubtitle = null
-                model.setEpisode(episode, "Subtitle")
+                // The player switches tracks live; posting the episode would reload the video and re-resolve the
+                // subtitle from scratch, which could land back on "Subtitles Off".
+                if (ctx.mpvActivity == null) model.setEpisode(episode, "Subtitle")
                 PrefManager.setCustomVal("subLang_${ctx.mediaId}", "None")
                 ctx.mpvActivity?.subtitleManager?.clearOnlineSubtitle(ctx.mediaId, episode.number)
                 ctx.mpvActivity?.subtitleManager?.disableSubtitles()
@@ -884,7 +886,9 @@ class SubtitleDialogFragment : ComposeBottomSheetFragment() {
                 val curExt = episode.extractors?.find { it.server.name == episode.selectedExtractor }
                 val subIdx = curExt?.subtitles?.indexOf(item) ?: -1
                 episode.selectedSubtitle = subIdx
-                model.setEpisode(episode, "Subtitle")
+                // The player switches tracks live; posting the episode would reload the video and re-resolve the
+                // subtitle from scratch, which could land back on "Subtitles Off".
+                if (ctx.mpvActivity == null) model.setEpisode(episode, "Subtitle")
                 PrefManager.setCustomVal("subLang_${ctx.mediaId}", item.language)
                 ctx.mpvActivity?.subtitleManager?.clearOnlineSubtitle(ctx.mediaId, episode.number)
                 val resolvedUrl = PlayerSubtitleManager.resolveSubtitleUrl(

@@ -1622,7 +1622,7 @@ class MpvPlayerActivity : AppCompatActivity() {
             PrefManager.setCustomVal("subLang_${media.id}", null)
             savedSubLang = null
         }
-        val subsEnabled = PrefManager.getVal<Boolean>(PrefName.Subtitles)
+        val subsEnabled = subtitlesWanted(savedSubLang)
         if (!subsEnabled || savedSubLang == "None") {
             hasExtSubtitles = ext.subtitles.isNotEmpty()
             subtitleManager.initialSubtitleLabel = null
@@ -1765,9 +1765,18 @@ class MpvPlayerActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * A subtitle the user picked for this show wins over the global "Subtitles" default; otherwise picking a
+     * track while that default is off left the next load stuck on "Subtitles Off".
+     */
+    private fun subtitlesWanted(savedSubLang: String?): Boolean {
+        if (savedSubLang == "None") return false
+        return PrefManager.getVal<Boolean>(PrefName.Subtitles) || !savedSubLang.isNullOrBlank()
+    }
+
     private fun resolvePlaybackSubtitleState(lang: String): Pair<Boolean, String?> {
-        val subsEnabled = PrefManager.getVal<Boolean>(PrefName.Subtitles)
         val savedSubLang: String? = PrefManager.getNullableCustomVal("subLang_${media.id}", null, String::class.java)
+        val subsEnabled = subtitlesWanted(savedSubLang)
         if (!subsEnabled || savedSubLang == "None") {
             return false to null
         }
