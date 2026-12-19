@@ -414,6 +414,12 @@ class PlayerSubtitleManager(
         customSubtitleView.visibility = View.GONE
     }
 
+    /** Picking a subtitle undoes an earlier "Subtitles Off", or the next episode would load with none. */
+    private fun clearSavedSubtitlesOff(mediaId: Int) {
+        val savedLang: String? = PrefManager.getNullableCustomVal("subLang_$mediaId", null, String::class.java)
+        if (savedLang == "None") PrefManager.setCustomVal("subLang_$mediaId", null)
+    }
+
     fun clearOnlineSubtitle(mediaId: Int? = null, clearPersistedForEp: String? = null) {
         currentActiveSubFile = null
         currentActiveSubRawContent = null
@@ -457,6 +463,33 @@ class PlayerSubtitleManager(
         serverSubJob?.cancel()
         clearPendingSelection()
         selectSubtitleTrack(-1)
+    }
+
+    /** Selects the online subtitle already loaded for this episode again (its card in the subtitle menu). */
+    fun reselectActiveOnlineSubtitle(): Boolean {
+        val mpvActivity = activity as? MpvPlayerActivity
+        mpvActivity?.let { clearSavedSubtitlesOff(MpvPlayerActivity.media.id) }
+        val file = currentActiveSubFile?.takeIf { it.exists() && it.length() > 0 }
+        if (file == null) {
+            // With subtitles off on load the saved file is never loaded, so load it from the store.
+            val epNum = mpvActivity?.let { runCatching { it.episode.number }.getOrNull() } ?: return false
+            return restoreSavedOnlineSubtitle(MpvPlayerActivity.media.id, epNum)
+        }
+        val mpv = getMpv() ?: return false
+        serverSubJob?.cancel()
+        clearPendingSelection()
+        autoSelectSuppressed = false
+        val label = "Online: ${activeSubtitleDisplayName ?: file.name}"
+        pendingSubtitleLabel = label
+        pendingSubtitleUrl = file.absolutePath
+        mpv.addAndSelectExternalSubtitle(
+            url = file.absolutePath,
+            label = label,
+            language = currentActiveSubLang.ifBlank { "und" }
+        )
+        mpv.setSubVisibility(true)
+        setupSubFormatting()
+        return true
     }
 
     fun restoreSavedOnlineSubtitle(mediaId: Int, episodeNumber: String): Boolean {
@@ -754,6 +787,7 @@ class PlayerSubtitleManager(
                     sourceFile = file
                 )
             }
+            clearSavedSubtitlesOff(MpvPlayerActivity.media.id)
         }
 
         mpv.addAndSelectExternalSubtitle(
@@ -935,6 +969,9 @@ class PlayerSubtitleManager(
 
     fun checkTracksForPendingSubtitles(tracks: List<SubtitleTrack>) {
         pendingRestoredSub?.let { restore ->
+            // The first emission is the empty list from before the file loads; a track added then is
+            // wiped by loadfile, which left a restored subtitle listed but not shown.
+            if ((getMpv()?.duration?.value ?: 0L) <= 0L) return
             pendingRestoredSub = null
             activity.runOnUiThread { restore() }
             return

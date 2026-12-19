@@ -37,7 +37,11 @@ object EpisodeSubtitleStore {
                 val savedSubsDir = File(context.filesDir, "saved_online_subs").apply { mkdirs() }
                 val ext = sourceFile.extension.ifBlank { "srt" }
                 val destFile = File(savedSubsDir, "sub_${mediaId}_${episodeNumber}_${sub.id.hashCode()}.$ext")
-                sourceFile.copyTo(destFile, overwrite = true)
+                // Restoring a saved subtitle applies it from this very file; copyTo with overwrite deletes
+                // the target first, which deleted the subtitle mpv was about to load.
+                if (sourceFile.canonicalPath != destFile.canonicalPath) {
+                    sourceFile.copyTo(destFile, overwrite = true)
+                }
                 persistentPath = destFile.absolutePath
             }
             val record = sub.copy(filePath = persistentPath)

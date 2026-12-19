@@ -1622,13 +1622,16 @@ class MpvPlayerActivity : AppCompatActivity() {
             PrefManager.setCustomVal("subLang_${media.id}", null)
             savedSubLang = null
         }
+        // An online subtitle saved for this episode is an explicit pick too, so it is restored even
+        // when the global "Subtitles" default is off.
+        val hasSavedOnlineSub = savedSubLang != "None" &&
+            subtitleManager.restoreSavedOnlineSubtitle(media.id, episode.number)
         val subsEnabled = subtitlesWanted(savedSubLang)
-        if (!subsEnabled || savedSubLang == "None") {
+        if (!hasSavedOnlineSub && (!subsEnabled || savedSubLang == "None")) {
             hasExtSubtitles = ext.subtitles.isNotEmpty()
             subtitleManager.initialSubtitleLabel = null
             return null
         }
-        val hasSavedOnlineSub = subtitleManager.restoreSavedOnlineSubtitle(media.id, episode.number)
         if (hasSavedOnlineSub) {
             subtitle = null
             hasExtSubtitles = ext.subtitles.isNotEmpty()

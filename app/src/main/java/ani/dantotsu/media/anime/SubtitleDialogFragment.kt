@@ -801,6 +801,9 @@ class SubtitleDialogFragment : ComposeBottomSheetFragment() {
             }
 
             card.onClick = {
+                // Picking it again (after Subtitles Off, or when it did not come back on load) has to
+                // select its track; closing the menu alone left subtitles off.
+                ctx.mpvActivity?.subtitleManager?.reselectActiveOnlineSubtitle()
                 updateActiveSubtitleBadge()
                 dismiss()
             }
