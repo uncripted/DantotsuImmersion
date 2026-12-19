@@ -44,6 +44,10 @@ enum class AnkiExportOutcome {
     ADDED_DIRECTLY,
     OPENED_ANKIDROID_INTENT,
     COPIED_TO_CLIPBOARD,
+    /** AnkiDroid is installed but Dantotsu may not use its database yet; the permission was requested. */
+    NEEDS_PERMISSION,
+    /** AnkiDroid is installed and allowed, but adding the note failed (see the log). */
+    FAILED,
 }
 
 /**
@@ -114,18 +118,19 @@ object AnkiDroidExporter {
         val isHttp = cleanUrl.startsWith("http://", ignoreCase = true) ||
             cleanUrl.startsWith("https://", ignoreCase = true)
 
+        val caFile = File(context.filesDir, "mpv_config/cacert.pem").takeIf { it.exists() }?.absolutePath
         val mp3File = File(dir, "audio_$ts.mp3")
         val m4aFile = File(dir, "audio_$ts.m4a")
         val isAdaptive = cleanUrl.contains(".m3u8", ignoreCase = true) || cleanUrl.contains(".mpd", ignoreCase = true)
 
         // Try AAC (.m4a) first because FFmpegKit always bundles the native AAC encoder.
-        val m4aArgs = buildAudioArgs(cleanUrl, headers, isHttp, isAdaptive, startSec, durationSec, m4aFile.absolutePath, useMp3 = false)
+        val m4aArgs = buildAudioArgs(cleanUrl, headers, isHttp, isAdaptive, startSec, durationSec, m4aFile.absolutePath, useMp3 = false, caFile = caFile)
         if (runFfmpegAudio(m4aArgs, m4aFile)) {
             return m4aFile.absolutePath
         }
         runCatching { m4aFile.delete() }
 
-        val mp3Args = buildAudioArgs(cleanUrl, headers, isHttp, isAdaptive, startSec, durationSec, mp3File.absolutePath, useMp3 = true)
+        val mp3Args = buildAudioArgs(cleanUrl, headers, isHttp, isAdaptive, startSec, durationSec, mp3File.absolutePath, useMp3 = true, caFile = caFile)
         if (runFfmpegAudio(mp3Args, mp3File)) {
             return mp3File.absolutePath
         }
@@ -152,9 +157,20 @@ object AnkiDroidExporter {
         durationSec: Double,
         outPath: String,
         useMp3: Boolean,
+        caFile: String?,
     ): Array<String> = buildList {
         add("-nostdin")
         add("-y")
+        if (isHttp) {
+            // FFmpeg has no system CA store on Android ("certificate verify failed"). Use the bundle mpv
+            // uses when it is there; the clip comes from the stream the player already opened.
+            add("-tls_verify")
+            add("0")
+            if (caFile != null) {
+                add("-ca_file")
+                add(caFile)
+            }
+        }
         if (isHttp && headers.isNotEmpty()) {
             val headerBlob = headers.entries.joinToString("\r\n") { "${it.key}: ${it.value}" } + "\r\n"
             add("-headers")
@@ -225,11 +241,21 @@ object AnkiDroidExporter {
         val deckName = PrefManager.getVal<String>(PrefName.ImmersionAnkiDeck).trim().ifEmpty { "Dantotsu Immersion" }
         val modelName = PrefManager.getVal<String>(PrefName.ImmersionAnkiModel).trim()
 
-        val addedDirectly = tryInsertViaContentProvider(context, card, deckName, modelName)
-        AnkiKnownWordsStore.getInstance(context).recordMinedCard(card, exportedToAnki = addedDirectly)
-        if (addedDirectly) {
-            return AnkiExportOutcome.ADDED_DIRECTLY
+        val ankiInstalled = context.packageManager.resolveContentProvider(ANKI_AUTHORITY, 0) != null
+        if (ankiInstalled) {
+            // Without the database permission the only fallback was AnkiDroid's "add note" screen, which
+            // cannot fill a Kiku/Lapis note and ignores the deck: ask for the permission instead.
+            if (!hasPermission(context)) {
+                context.findActivity()?.let { activity ->
+                    activity.runOnUiThread { ensurePermission(activity) }
+                }
+                return AnkiExportOutcome.NEEDS_PERMISSION
+            }
+            val added = tryInsertViaContentProvider(context, card, deckName, modelName)
+            AnkiKnownWordsStore.getInstance(context).recordMinedCard(card, exportedToAnki = added)
+            return if (added) AnkiExportOutcome.ADDED_DIRECTLY else AnkiExportOutcome.FAILED
         }
+        AnkiKnownWordsStore.getInstance(context).recordMinedCard(card, exportedToAnki = false)
 
         if (allowInteractiveFallback && trySendFlashcardIntent(context, card, deckName)) {
             return AnkiExportOutcome.OPENED_ANKIDROID_INTENT
@@ -245,6 +271,16 @@ object AnkiDroidExporter {
             copyToClipboard(tsv, false)
         }
         return AnkiExportOutcome.COPIED_TO_CLIPBOARD
+    }
+
+    private fun hasPermission(context: Context): Boolean =
+        androidx.core.content.ContextCompat.checkSelfPermission(context, ANKI_PERMISSION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private tailrec fun Context.findActivity(): android.app.Activity? = when (this) {
+        is android.app.Activity -> this
+        is android.content.ContextWrapper -> baseContext.findActivity()
+        else -> null
     }
 
     private fun tryInsertViaContentProvider(

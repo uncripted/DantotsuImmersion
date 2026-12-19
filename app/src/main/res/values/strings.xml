@@ -1828,6 +1828,8 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="immersion_mining">Mining…</string>
     <string name="immersion_mined_ok">Mined to Anki</string>
     <string name="immersion_mined_clipboard">AnkiDroid not found — card copied to clipboard</string>
+    <string name="immersion_mined_needs_permission">Allow Dantotsu to use AnkiDroid, then mine again</string>
+    <string name="immersion_mined_failed">Could not add the card to AnkiDroid</string>
     <string name="immersion_test_all_extensions">Test all</string>
     <string name="immersion_ext_working">Working</string>
     <string name="immersion_ext_cloudflare">Cloudflare</string>

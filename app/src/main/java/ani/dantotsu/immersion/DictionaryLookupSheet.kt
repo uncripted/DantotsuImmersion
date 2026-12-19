@@ -333,6 +333,8 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                                                     AnkiExportOutcome.ADDED_DIRECTLY -> getString(R.string.immersion_mined_ok)
                                                     AnkiExportOutcome.OPENED_ANKIDROID_INTENT -> getString(R.string.immersion_mined_ok)
                                                     AnkiExportOutcome.COPIED_TO_CLIPBOARD -> getString(R.string.immersion_mined_clipboard)
+                                                    AnkiExportOutcome.NEEDS_PERMISSION -> getString(R.string.immersion_mined_needs_permission)
+                                                    AnkiExportOutcome.FAILED -> getString(R.string.immersion_mined_failed)
                                                 }
                                                 snackString(msg, activity)
                                             }

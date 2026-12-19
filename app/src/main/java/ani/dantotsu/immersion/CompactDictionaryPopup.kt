@@ -1,5 +1,6 @@
 package ani.dantotsu.immersion
 
+import ani.dantotsu.R
 import android.annotation.SuppressLint
 import android.content.Context
 import android.view.MotionEvent
@@ -641,9 +642,12 @@ fun CompactDictionaryPopup(
                                                 else -> ""
                                             }
                                             onNotify(
-                                                if (outcome == AnkiExportOutcome.COPIED_TO_CLIPBOARD)
-                                                    "AnkiDroid not found — card copied to clipboard"
-                                                else "Mined ${match.term}$mediaNote"
+                                                when (outcome) {
+                                                    AnkiExportOutcome.COPIED_TO_CLIPBOARD -> context.getString(R.string.immersion_mined_clipboard)
+                                                    AnkiExportOutcome.NEEDS_PERMISSION -> context.getString(R.string.immersion_mined_needs_permission)
+                                                    AnkiExportOutcome.FAILED -> context.getString(R.string.immersion_mined_failed)
+                                                    else -> "Mined ${match.term}$mediaNote"
+                                                }
                                             )
                                         }
                                     }
