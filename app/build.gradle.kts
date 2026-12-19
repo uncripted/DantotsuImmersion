@@ -44,10 +44,41 @@ fun computeGitCommitHash(): String {
 
 val gitCommitHash = computeGitCommitHash()
 
+// One fixed key for every build that users install. Without it each CI run signs with a
+// freshly generated debug key, and Android refuses to update over an install signed with
+// another key, so the in-app updater could only work after an uninstall.
+// CI: IMMERSION_KEYSTORE_FILE + IMMERSION_KEYSTORE_PASSWORD (decoded from repo secrets).
+// Local: keystore.properties in the repo root (gitignored) with storeFile + storePassword.
+val immersionSigning: Pair<File, String>? = run {
+    val envFile = System.getenv("IMMERSION_KEYSTORE_FILE")
+    val envPass = System.getenv("IMMERSION_KEYSTORE_PASSWORD")
+    if (!envFile.isNullOrBlank() && !envPass.isNullOrBlank()) {
+        return@run file(envFile) to envPass
+    }
+    val propsFile = rootProject.file("keystore.properties")
+    if (!propsFile.exists()) return@run null
+    val props = java.util.Properties().apply { propsFile.inputStream().use { load(it) } }
+    val store = props.getProperty("storeFile") ?: return@run null
+    val pass = props.getProperty("storePassword") ?: return@run null
+    rootProject.file(store) to pass
+}?.takeIf { it.first.exists() }
+
 android {
     namespace = "ani.dantotsu"
     compileSdk = 37
     compileSdkMinor = 2
+
+    signingConfigs {
+        immersionSigning?.let { (storeFile, password) ->
+            create("immersion") {
+                this.storeFile = storeFile
+                storePassword = password
+                keyAlias = "immersion"
+                keyPassword = password
+            }
+        }
+    }
+    val installSigning = signingConfigs.findByName("immersion") ?: signingConfigs.getByName("debug")
 
     defaultConfig {
         applicationId = "ani.dantotsu"
@@ -62,7 +93,7 @@ android {
             .joinToString("")
             .toInt() + immersionRelease
 
-        signingConfig = signingConfigs.getByName("debug")
+        signingConfig = installSigning
     }
 
     splits {
@@ -98,6 +129,7 @@ android {
             isMinifyEnabled = false
             isShrinkResources = false
             isDefault = true
+            signingConfig = installSigning
         }
 
         getByName("debug") {
@@ -106,6 +138,7 @@ android {
             manifestPlaceholders["icon_placeholder"] = "@mipmap/ic_launcher_beta"
             manifestPlaceholders["icon_placeholder_round"] = "@mipmap/ic_launcher_beta_round"
             isDebuggable = false
+            signingConfig = installSigning
         }
 
         getByName("release") {
