@@ -202,10 +202,15 @@ object JapaneseLookupEngine {
             if (nearest != null) return nearest.start to nearest.end
         }
         if (safeIdx == token.start) return token.start to token.end
-        // A tap inside a token scans from the tapped character, as Yomitan does, so the later
-        // characters of a long token (父さま -> さま) can still be looked up on their own.
+        // A token that is a dictionary word is looked up whole wherever it is tapped (険 in 冒険 -> 冒険).
+        // Only a token the dictionary does not know (a heuristic guess) is scanned from the tapped
+        // character, so its later characters can still be looked up on their own.
         val store = YomitanDictionaryStore.getInstance(context)
-        val dictLen = if (store.hasEnabledDictionaries()) findLongestDictionarySpan(store, sentence, safeIdx) else 0
+        val hasDict = store.hasEnabledDictionaries()
+        if (!hasDict || findLongestDictionarySpan(store, sentence, token.start) == token.end - token.start) {
+            return token.start to token.end
+        }
+        val dictLen = findLongestDictionarySpan(store, sentence, safeIdx)
         val end = if (dictLen >= 2) safeIdx + dictLen else heuristicTokenEnd(sentence, safeIdx)
         return safeIdx to end.coerceIn(safeIdx + 1, sentence.length)
     }
