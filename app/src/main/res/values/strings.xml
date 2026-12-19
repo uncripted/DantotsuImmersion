@@ -423,6 +423,9 @@
     <string name="year">Year</string>
     <string name="apply">Apply</string>
     <string name="cancel">Cancel</string>
+    <string name="uninstall">Uninstall</string>
+    <string name="update_signature_mismatch_title">Reinstall needed once</string>
+    <string name="update_signature_mismatch_message">This update is signed with a different key than the installed app, so Android won\'t install it over it. Uninstall the app, then open the downloaded APK from your Downloads folder. Back up your settings first, because uninstalling clears the app\'s data. Later updates install normally.</string>
     <string name="edit">Edit</string>
     <string name="publish">Publish</string>
     <string name="reply_hint">Write a response…</string>

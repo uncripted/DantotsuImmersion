@@ -7,7 +7,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.widget.TextView
 import androidx.core.content.ContextCompat
@@ -28,6 +31,7 @@ import ani.dantotsu.snackString
 import ani.dantotsu.toast
 import ani.dantotsu.tryWithSuspend
 import ani.dantotsu.util.Logger
+import ani.dantotsu.util.customAlertDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
@@ -35,6 +39,8 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.decodeFromJsonElement
+import java.io.File
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -204,7 +210,7 @@ object AppUpdater {
                     if (downloadId != id) return
                     runCatching { unregisterReceiver(this) }
                     downloadManager.getUriForDownloadedFile(downloadId)?.let {
-                        openApk(this@downloadUpdate, it)
+                        installUpdate(this@downloadUpdate, it)
                     }
                 } catch (e: Exception) {
                     logError(e)
@@ -217,6 +223,79 @@ object AppUpdater {
             IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
             ContextCompat.RECEIVER_EXPORTED
         )
+    }
+
+    /**
+     * Android only updates an app with an APK signed by the same key. Builds made before the
+     * fork had a fixed release key were each signed with a random CI key, so the system
+     * installer just failed with "App not installed". Check first and say what to do.
+     */
+    private fun installUpdate(activity: Activity, uri: Uri) {
+        MainScope().launch(Dispatchers.IO) {
+            // Copying the APK to read its signature takes a moment, so keep it off the main thread.
+            val sameKey = runCatching { hasSameSigner(activity, uri) }
+                .onFailure { logError(it) }
+                .getOrNull()
+            activity.runOnUiThread {
+                if (sameKey != false || activity.isFinishing || activity.isDestroyed) {
+                    openApk(activity, uri)
+                    return@runOnUiThread
+                }
+                activity.customAlertDialog().apply {
+                    setTitle(activity.getString(R.string.update_signature_mismatch_title))
+                    setMessage(activity.getString(R.string.update_signature_mismatch_message))
+                    setPosButton(activity.getString(R.string.uninstall)) {
+                        runCatching {
+                            activity.startActivity(
+                                Intent(Intent.ACTION_DELETE, Uri.parse("package:${activity.packageName}"))
+                            )
+                        }.onFailure { logError(it) }
+                    }
+                    setNegButton(activity.getString(R.string.cancel))
+                    show()
+                }
+            }
+        }
+    }
+
+    /** null when either signature can't be read (then the installer decides). */
+    private fun hasSameSigner(context: Context, uri: Uri): Boolean? {
+        val apk = File(context.cacheDir, "update-check.apk")
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                apk.outputStream().use { input.copyTo(it) }
+            } ?: return null
+            val pm = context.packageManager
+            val downloaded = signerDigests(
+                pm.getPackageArchiveInfo(apk.absolutePath, signingFlags()) ?: return null
+            )
+            val installed = signerDigests(pm.getPackageInfo(context.packageName, signingFlags()))
+            if (downloaded.isEmpty() || installed.isEmpty()) return null
+            // Any shared certificate counts, so a key rotation (signing lineage) is not flagged.
+            return downloaded.any { it in installed }
+        } finally {
+            apk.delete()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun signingFlags(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) PackageManager.GET_SIGNING_CERTIFICATES
+        else PackageManager.GET_SIGNATURES
+
+    @Suppress("DEPRECATION")
+    private fun signerDigests(info: PackageInfo): Set<String> {
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.let {
+                if (it.hasMultipleSigners()) it.apkContentsSigners else it.signingCertificateHistory
+            }
+        } else {
+            info.signatures
+        }
+        val md = MessageDigest.getInstance("SHA-256")
+        return sigs.orEmpty().map { sig ->
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
     }
 
     private fun openApk(context: Context, uri: Uri) {

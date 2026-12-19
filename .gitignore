@@ -43,3 +43,6 @@ crowdin.yml
 
 # Local reference repositories (not committed)
 _reference/
+
+# Release signing (see app/build.gradle.kts)
+keystore.properties
