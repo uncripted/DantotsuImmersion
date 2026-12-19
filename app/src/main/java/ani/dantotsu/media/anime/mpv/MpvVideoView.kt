@@ -944,10 +944,40 @@ class MpvVideoView @JvmOverloads constructor(
         }
     }
 
+    fun getCurrentMediaPath(): String? {
+        val fromProp = runCatching { mpv?.getPropertyString("path") }.getOrNull()?.takeIf { it.isNotBlank() }
+        return fromProp ?: pendingMediaState?.videoUrl?.takeIf { it.isNotBlank() }
+    }
+
+    fun getCurrentMediaHeaders(): Map<String, String> = pendingMediaState?.headers.orEmpty()
+
+    /** Captures a clean video frame directly via libmpv as a fallback when PixelCopy fails. */
+    fun captureScreenshotToFile(outputPath: String): Boolean {
+        if (!isInitialized || isShutdown.get()) return false
+        val m = mpv ?: return false
+        return try {
+            m.command("screenshot-to-file", outputPath, "video")
+            val f = File(outputPath)
+            f.exists() && f.length() > 1024L
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun selectSubtitleTrack(trackId: Int) {
         if (!isInitialized || isShutdown.get()) return
         val m = mpv ?: return
-        if (trackId == -1) m.setPropertyString("sid", "no") else m.setPropertyInt("sid", trackId)
+        if (trackId == -1) {
+            m.setPropertyString("sid", "no")
+            _currentSubtitleTrack.value = null
+        } else {
+            m.setPropertyInt("sid", trackId)
+            m.setPropertyString("sub-visibility", "yes")
+            _subtitleTracks.value.firstOrNull { it.id == trackId }?.let { matched ->
+                _currentSubtitleTrack.value = matched
+            }
+            refreshTracks()
+        }
     }
 
     fun selectVideoTrack(trackId: Int) {
@@ -983,6 +1013,13 @@ class MpvVideoView @JvmOverloads constructor(
     fun addAndSelectExternalSubtitle(url: String, headers: Map<String, String> = emptyMap(), label: String? = null, language: String? = null) {
         if (!isInitialized || isShutdown.get()) return
         val m = mpv ?: return
+        // If this exact file/URL is already loaded in mpv, re-select its existing track instead of
+        // calling sub-add again (duplicate sub-add can fail or leave sid stuck at "no").
+        val existing = _subtitleTracks.value.firstOrNull { it.externalFilename == url }
+        if (existing != null) {
+            selectSubtitleTrack(existing.id)
+            return
+        }
         if (headers.isNotEmpty()) {
             applyHttpHeaders(m, url, headers)
         }
@@ -991,6 +1028,14 @@ class MpvVideoView @JvmOverloads constructor(
         if (!language.isNullOrBlank()) cmd.add(language)
         m.command(*cmd.toTypedArray())
         m.setPropertyString("sub-visibility", "yes")
+        refreshTracks()
+        val added = _subtitleTracks.value.firstOrNull {
+            it.externalFilename == url || (!label.isNullOrBlank() && (it.rawTitle == label || it.name == label))
+        }
+        if (added != null) {
+            m.setPropertyInt("sid", added.id)
+            _currentSubtitleTrack.value = added
+        }
     }
 
     fun setSubDelaySeconds(seconds: Double) {

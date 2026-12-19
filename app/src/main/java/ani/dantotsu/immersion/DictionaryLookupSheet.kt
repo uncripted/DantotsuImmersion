@@ -66,6 +66,7 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
     override val opensOverImmersiveScreen: Boolean get() = true
 
     var onDismissCallback: (() -> Unit)? = null
+    var onExtractAudio: ((startMs: Long, endMs: Long) -> String?)? = null
 
     override fun onStart() {
         super.onStart()
@@ -101,6 +102,8 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
         val sourceTitle = arguments?.getString(ARG_SOURCE_TITLE)
         val clipWindow = arguments?.getString(ARG_CLIP_WINDOW)
         val screenshotPath = arguments?.getString(ARG_SCREENSHOT_PATH)
+        val audioStartMs = arguments?.getLong(ARG_AUDIO_START_MS, -1L) ?: -1L
+        val audioEndMs = arguments?.getLong(ARG_AUDIO_END_MS, -1L) ?: -1L
 
         var startOffset by remember(sentence) {
             mutableIntStateOf(initialStart.coerceIn(0, (sentence.length - 1).coerceAtLeast(0)))
@@ -298,6 +301,9 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                                         if (miningKey != null) return@JidoujishoMatchCard
                                         miningKey = itemKey
                                         coroutineScope.launch(Dispatchers.IO) {
+                                            val audioPath = if (audioEndMs > audioStartMs && audioStartMs >= 0L) {
+                                                runCatching { onExtractAudio?.invoke(audioStartMs, audioEndMs) }.getOrNull()
+                                            } else null
                                             val translation = if (GeminiTranslator.isConfigured()) {
                                                 GeminiTranslator.translateSentence(sentence, match.term)
                                             } else null
@@ -313,6 +319,7 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                                                     sourceTitle = sourceTitle,
                                                     clipWindow = clipWindow,
                                                     screenshotPath = screenshotPath,
+                                                    sentenceAudioPath = audioPath,
                                                     frequencyDisplay = match.frequency?.let { "${it.dictionaryTitle} #${it.display}" },
                                                     matchedSurface = match.matchedSurface,
                                                     dictionaryTitle = match.dictionaryTitle,
@@ -347,6 +354,8 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
         private const val ARG_SOURCE_TITLE = "source_title"
         private const val ARG_CLIP_WINDOW = "clip_window"
         private const val ARG_SCREENSHOT_PATH = "screenshot_path"
+        private const val ARG_AUDIO_START_MS = "audio_start_ms"
+        private const val ARG_AUDIO_END_MS = "audio_end_ms"
 
         fun newInstance(
             sentence: String,
@@ -355,6 +364,8 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
             sourceTitle: String? = null,
             clipWindow: String? = null,
             screenshotPath: String? = null,
+            audioStartMs: Long = -1L,
+            audioEndMs: Long = -1L,
         ): DictionaryLookupSheet =
             DictionaryLookupSheet().apply {
                 arguments = Bundle().apply {
@@ -364,6 +375,8 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                     if (!sourceTitle.isNullOrBlank()) putString(ARG_SOURCE_TITLE, sourceTitle)
                     if (!clipWindow.isNullOrBlank()) putString(ARG_CLIP_WINDOW, clipWindow)
                     if (!screenshotPath.isNullOrBlank()) putString(ARG_SCREENSHOT_PATH, screenshotPath)
+                    putLong(ARG_AUDIO_START_MS, audioStartMs)
+                    putLong(ARG_AUDIO_END_MS, audioEndMs)
                 }
             }
     }

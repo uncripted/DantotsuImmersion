@@ -10,6 +10,8 @@ import ani.dantotsu.immersion.AnkiFieldMapping
 import ani.dantotsu.immersion.AnkiFieldMappingSheet
 import ani.dantotsu.immersion.AnkiKnownWordsStore
 import ani.dantotsu.immersion.DictionaryManagerSheet
+import ani.dantotsu.immersion.ImmersionOcrHelper
+import ani.dantotsu.immersion.MangaOcrOnnx
 import ani.dantotsu.immersion.MinedCardsHistorySheet
 import ani.dantotsu.immersion.VerifiedExtensionsSheet
 import kotlinx.coroutines.Dispatchers
@@ -128,7 +130,6 @@ object ImmersionScreen : SettingsScreen(
                 icon = R.drawable.ic_round_auto_awesome_24,
                 labels = { ctx -> ocrEngineLabels(ctx) },
                 enabled = { PrefManager.getVal(PrefName.ImmersionSubtitleOcrEnabled) },
-                refresh = true,
             ),
             actionRow(
                 id = "immersion_dictionaries",
@@ -161,9 +162,62 @@ object ImmersionScreen : SettingsScreen(
                 title = R.string.immersion_manga_ocr_engine,
                 summary = R.string.immersion_manga_ocr_engine_desc,
                 icon = R.drawable.ic_round_auto_awesome_24,
-                labels = { ctx -> ocrEngineLabels(ctx) },
+                labels = { ctx -> ocrEngineLabels(ctx) + ctx.getString(R.string.immersion_ocr_engine_manga_ocr) },
                 enabled = { PrefManager.getVal(PrefName.ImmersionMangaAutoOcr) },
                 refresh = true,
+            ),
+            actionRow(
+                id = "immersion_manga_ocr_model",
+                title = R.string.immersion_manga_ocr_model,
+                summary = R.string.immersion_manga_ocr_model_desc,
+                icon = R.drawable.ic_round_auto_awesome_24,
+                current = { ctx ->
+                    val progress = MangaOcrOnnx.downloadProgress
+                    when {
+                        progress != null -> ctx.getString(R.string.immersion_manga_ocr_model_downloading, (progress * 100).toInt())
+                        MangaOcrOnnx.isInstalled(ctx) -> ctx.getString(R.string.immersion_manga_ocr_model_installed)
+                        else -> ctx.getString(R.string.immersion_manga_ocr_model_missing, MangaOcrOnnx.DOWNLOAD_BYTES / 1_000_000)
+                    }
+                },
+                onClick = { host, _ ->
+                    val act = host.activity
+                    if (MangaOcrOnnx.downloadProgress != null) return@actionRow
+                    if (MangaOcrOnnx.isInstalled(act)) {
+                        act.lifecycleScope.launch {
+                            MangaOcrOnnx.delete(act)
+                            snackString(act.getString(R.string.immersion_manga_ocr_model_deleted), act)
+                            host.refresh()
+                        }
+                        return@actionRow
+                    }
+                    act.lifecycleScope.launch {
+                        // Refresh the row while the download runs so its progress shows.
+                        val ticker = launch {
+                            while (true) {
+                                host.refresh()
+                                kotlinx.coroutines.delay(1000)
+                            }
+                        }
+                        val ok = MangaOcrOnnx.download(act)
+                        ticker.cancel()
+                        if (ok) PrefManager.setVal(PrefName.ImmersionMangaOcrEngine, ImmersionOcrHelper.ENGINE_MANGA_OCR)
+                        snackString(
+                            act.getString(if (ok) R.string.immersion_manga_ocr_model_ready else R.string.immersion_manga_ocr_model_failed),
+                            act,
+                        )
+                        host.refresh()
+                    }
+                },
+            ),
+            switchRow(
+                key = PrefName.ImmersionMangaLensFullPage,
+                title = R.string.immersion_manga_lens_full_page,
+                summary = R.string.immersion_manga_lens_full_page_desc,
+                icon = R.drawable.ic_round_image_search_24,
+                enabled = {
+                    PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAutoOcr) &&
+                        PrefManager.getVal<Int>(PrefName.ImmersionMangaOcrEngine) == ImmersionOcrHelper.ENGINE_GOOGLE_LENS
+                },
             ),
             switchRow(
                 key = PrefName.ImmersionMangaSingleTapLookup,
@@ -285,6 +339,46 @@ object ImmersionScreen : SettingsScreen(
                         host.refresh()
                     },
                 ),
+            ),
+            switchRow(
+                key = PrefName.ImmersionAutoContextExpand,
+                title = R.string.immersion_auto_context_expand,
+                summary = R.string.immersion_auto_context_expand_desc,
+                icon = R.drawable.ic_round_subtitles_24,
+            ),
+            actionRow(
+                id = "immersion_known_words_decks",
+                title = R.string.immersion_known_decks,
+                summary = R.string.immersion_known_decks_desc,
+                icon = R.drawable.ic_round_collections_bookmark_24,
+                keys = listOf(PrefName.ImmersionKnownWordsDecks),
+                current = { ctx ->
+                    val selected = AnkiKnownWordsStore.getSelectedKnownWordDecks()
+                    if (selected.isEmpty()) ctx.getString(R.string.immersion_known_decks_all)
+                    else selected.joinToString(", ")
+                },
+                onClick = { host, _ ->
+                    showKnownWordDecksPicker(host)
+                },
+            ),
+            choiceRow(
+                key = PrefName.ImmersionLemmaMode,
+                title = R.string.immersion_lemma_mode,
+                summary = R.string.immersion_lemma_mode_desc,
+                icon = R.drawable.ic_round_translate_24,
+                labels = { ctx ->
+                    listOf(
+                        ctx.getString(R.string.immersion_lemma_mode_deinflect),
+                        ctx.getString(R.string.immersion_lemma_mode_exact),
+                        ctx.getString(R.string.immersion_lemma_mode_aggressive),
+                    )
+                },
+            ),
+            switchRow(
+                key = PrefName.ImmersionKnownTreatNewAsLearning,
+                title = R.string.immersion_known_new_as_learning,
+                summary = R.string.immersion_known_new_as_learning_desc,
+                icon = R.drawable.ic_round_subtitles_24,
             ),
             actionRow(
                 id = "immersion_anki_sync",
@@ -515,6 +609,67 @@ object ImmersionScreen : SettingsScreen(
             }
             setNegButton(activity.getString(R.string.immersion_cancel))
             show()
+        }
+    }
+
+    private fun showKnownWordDecksPicker(host: SettingsHost) {
+        val activity = host.activity
+        if (!AnkiDroidExporter.ensurePermission(activity)) {
+            snackString("Grant AnkiDroid database permission, then try again", activity)
+            return
+        }
+        activity.lifecycleScope.launch(Dispatchers.IO) {
+            val decks = AnkiKnownWordsStore.getInstance(activity).listAvailableDecks(activity)
+            val currentlySelected = AnkiKnownWordsStore.getSelectedKnownWordDecks().toMutableSet()
+            withContext(Dispatchers.Main) {
+                if (decks.isEmpty()) {
+                    // Fallback manual newline-separated editor if AnkiDroid isn't reachable.
+                    val pad = (20 * activity.resources.displayMetrics.density).toInt()
+                    val input = EditText(activity).apply {
+                        setText(currentlySelected.joinToString("\n"))
+                        hint = "One deck name per line (blank = all decks)"
+                        minLines = 3
+                    }
+                    val container = FrameLayout(activity).apply {
+                        setPadding(pad, pad / 2, pad, 0)
+                        addView(input)
+                    }
+                    activity.customAlertDialog().apply {
+                        setTitle(activity.getString(R.string.immersion_known_decks))
+                        setMessage("Could not query AnkiDroid decks. Enter deck names manually (one per line), or leave blank for all decks.")
+                        setCustomView(container)
+                        setPosButton(activity.getString(R.string.immersion_save)) {
+                            val parsed = input.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }
+                            AnkiKnownWordsStore.setSelectedKnownWordDecks(parsed)
+                            host.refresh()
+                            snackString(activity.getString(R.string.immersion_saved), activity)
+                        }
+                        setNegButton(activity.getString(R.string.immersion_cancel))
+                        show()
+                    }
+                    return@withContext
+                }
+
+                val checked = BooleanArray(decks.size) { decks[it] in currentlySelected }
+                androidx.appcompat.app.AlertDialog.Builder(activity)
+                    .setTitle(activity.getString(R.string.immersion_known_decks))
+                    .setMultiChoiceItems(decks.toTypedArray(), checked) { _, which, isChecked ->
+                        checked[which] = isChecked
+                    }
+                    .setNeutralButton(activity.getString(R.string.immersion_known_decks_all)) { _, _ ->
+                        AnkiKnownWordsStore.setSelectedKnownWordDecks(emptyList())
+                        host.refresh()
+                        snackString(activity.getString(R.string.immersion_saved), activity)
+                    }
+                    .setNegativeButton(activity.getString(R.string.immersion_cancel), null)
+                    .setPositiveButton(activity.getString(R.string.immersion_save)) { _, _ ->
+                        val picked = decks.filterIndexed { idx, _ -> checked[idx] }
+                        AnkiKnownWordsStore.setSelectedKnownWordDecks(picked)
+                        host.refresh()
+                        snackString(activity.getString(R.string.immersion_saved), activity)
+                    }
+                    .show()
+            }
         }
     }
 }

@@ -9,6 +9,7 @@ import androidx.compose.ui.unit.dp as composeDp
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -1495,13 +1496,17 @@ class MangaReaderActivity : AppCompatActivity() {
 
     private val immersionOcrCache = MangaImmersionOcrCache()
     private val activeMangaPopupState = androidx.compose.runtime.mutableStateOf<CompactPopupState?>(null)
+    private val isOcrLoading = androidx.compose.runtime.mutableStateOf(false)
     private val mangaPopupAtTop = androidx.compose.runtime.mutableStateOf(false)
     private var lastMangaTapHit: MangaOcrTapHit? = null
+    private var onDemandOcrToken = 0L
+    private var activeOnDemandOcrJob: kotlinx.coroutines.Job? = null
 
     private fun setupMangaImmersionPopupOverlay() {
         binding.mangaReaderPopupOverlay.setContent {
             ani.dantotsu.ui.theme.DantotsuTheme {
                 val popup = activeMangaPopupState.value
+                val loadingOcr = isOcrLoading.value
                 val atTop = mangaPopupAtTop.value
                 if (popup != null) {
                     androidx.compose.foundation.layout.Box(
@@ -1562,18 +1567,54 @@ class MangaReaderActivity : AppCompatActivity() {
                             },
                         )
                     }
+                } else if (loadingOcr) {
+                    androidx.compose.foundation.layout.Box(
+                        modifier = androidx.compose.ui.Modifier
+                            .fillMaxSize()
+                            .padding(bottom = 36.composeDp),
+                        contentAlignment = androidx.compose.ui.Alignment.BottomCenter,
+                    ) {
+                        androidx.compose.material3.Surface(
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                            shadowElevation = 6.composeDp,
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(20.composeDp),
+                        ) {
+                            Row(
+                                modifier = androidx.compose.ui.Modifier.padding(
+                                    horizontal = 14.composeDp,
+                                    vertical = 8.composeDp,
+                                ),
+                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.composeDp),
+                            ) {
+                                androidx.compose.material3.CircularProgressIndicator(
+                                    modifier = androidx.compose.ui.Modifier.size(14.composeDp),
+                                    strokeWidth = 2.composeDp,
+                                )
+                                Text(
+                                    text = "Scanning…",
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    private val refinedBubbleCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val refinedBubbleCache = java.util.concurrent.ConcurrentHashMap<String, ani.dantotsu.immersion.RefinedBubbleResult>()
     private var lastRefinedBubbleSentence: String? = null
     private var activeRefineJob: kotlinx.coroutines.Job? = null
 
     private fun dismissMangaPopup() {
         activeRefineJob?.cancel()
         activeRefineJob = null
+        activeOnDemandOcrJob?.cancel()
+        activeOnDemandOcrJob = null
+        onDemandOcrToken++
+        isOcrLoading.value = false
         activeMangaPopupState.value = null
         binding.mangaReaderPopupOverlay.visibility = View.GONE
     }
@@ -1588,17 +1629,41 @@ class MangaReaderActivity : AppCompatActivity() {
         ) return
         for (pageView in collectVisiblePageImageViews()) {
             val key = pageView.getTag(R.id.imgProgCover) as? String ?: continue
-            val bmp = (pageView.getTag(R.id.imgProgImageNoGestures) as? Bitmap)
-                ?: (pageView.parent as? View)?.getTag(R.id.imgProgImageNoGestures) as? Bitmap
-                ?: continue
+            val bmp = getOcrSourceBitmapForView(pageView) ?: continue
             if (!bmp.isRecycled) onMangaPageBitmapLoaded(key, bmp)
+        }
+    }
+
+    private fun getOcrSourceBitmapForView(pageView: SubsamplingScaleImageView): Bitmap? {
+        return (pageView.getTag(R.id.imgOcrSourceBitmap) as? Bitmap)?.takeIf { !it.isRecycled }
+            ?: (pageView.getTag(R.id.imgProgImageNoGestures) as? Bitmap)?.takeIf { !it.isRecycled }
+            ?: ((pageView.parent as? View)?.getTag(R.id.imgProgImageNoGestures) as? Bitmap)?.takeIf { !it.isRecycled }
+    }
+
+    /**
+     * Ensures OCR receives an ARGB_8888 bitmap at full resolution (only scaling down ultra-huge
+     * images above 6 megapixels so ML Kit stays fast and OOM-safe without blurring manga text).
+     */
+    private fun prepareOcrBitmap(bitmap: Bitmap): Pair<Bitmap, Boolean> {
+        val pixels = bitmap.width.toLong() * bitmap.height.toLong()
+        val maxPixels = 6_000_000L
+        if (pixels > maxPixels) {
+            val scale = kotlin.math.sqrt(maxPixels.toDouble() / pixels.toDouble())
+            val dstW = (bitmap.width * scale).toInt().coerceAtLeast(1)
+            val dstH = (bitmap.height * scale).toInt().coerceAtLeast(1)
+            return Bitmap.createScaledBitmap(bitmap, dstW, dstH, true) to true
+        }
+        return if (bitmap.config != Bitmap.Config.ARGB_8888) {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false) to true
+        } else {
+            bitmap to false
         }
     }
 
     /**
      * Triggered immediately by [ImageAdapter] when a manga page finishes decoding.
-     * Reuses the already-decoded bitmap (zero extra downloads) to populate the layout-aware,
-     * furigana-aware OCR cache so single-tap lookups are instant on Page 1 & all visible pages.
+     * Reuses the already-decoded pre-downscale bitmap (zero extra downloads) to populate the
+     * layout-aware, furigana-aware OCR cache so single-tap lookups are instant on all pages.
      */
     fun onMangaPageBitmapLoaded(pageKey: String, bitmap: Bitmap) {
         if (!PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAutoOcr) ||
@@ -1612,12 +1677,8 @@ class MangaReaderActivity : AppCompatActivity() {
             var copiedBitmap: Bitmap? = null
             try {
                 if (bitmap.isRecycled) return@launch
-                // ML Kit InputImage.fromBitmap requires ARGB_8888 (MangaCache decodes RGB_565).
-                val ocrBitmap = if (bitmap.config != Bitmap.Config.ARGB_8888) {
-                    bitmap.copy(Bitmap.Config.ARGB_8888, false).also { copiedBitmap = it }
-                } else {
-                    bitmap
-                }
+                val (ocrBitmap, shouldRecycle) = prepareOcrBitmap(bitmap)
+                if (shouldRecycle) copiedBitmap = ocrBitmap
                 val res = immersionOcrCache.getOrRecognize(pageKey, ocrBitmap, filterFurigana)
                 val furiCount = res.bubbles.sumOf { it.furigana.size }
                 ani.dantotsu.util.Logger.log(
@@ -1635,6 +1696,16 @@ class MangaReaderActivity : AppCompatActivity() {
         // Pages are OCR'd directly via onMangaPageBitmapLoaded when decoded by ImageAdapter.
     }
 
+    internal fun findCurrentPageImageView(): SubsamplingScaleImageView? {
+        if (defaultSettings.layout == PAGED) {
+            val pagerRv = binding.mangaReaderPager.getChildAt(0) as? RecyclerView ?: return null
+            val currentIdx = binding.mangaReaderPager.currentItem
+            val holderView = pagerRv.findViewHolderForAdapterPosition(currentIdx)?.itemView ?: return null
+            return holderView.findViewById(R.id.imgProgImageNoGestures)
+        }
+        return collectVisiblePageImageViews().firstOrNull()
+    }
+
     private fun collectVisiblePageImageViews(): List<SubsamplingScaleImageView> {
         val out = mutableListOf<SubsamplingScaleImageView>()
         fun collectFrom(group: ViewGroup?) {
@@ -1649,7 +1720,7 @@ class MangaReaderActivity : AppCompatActivity() {
             }
         }
         if (defaultSettings.layout == PAGED) {
-            collectFrom(binding.mangaReaderPager)
+            findCurrentPageImageView()?.takeIf { it.visibility == View.VISIBLE }?.let { out.add(it) }
         } else {
             collectFrom(binding.mangaReaderRecycler)
         }
@@ -1677,6 +1748,10 @@ class MangaReaderActivity : AppCompatActivity() {
      * Maps a screen-space tap `(rawX, rawY)` into `iv`'s unzoomed local view coordinates,
      * properly inverting any ancestor [GestureFrameLayout] zoom/pan/rotation canvas matrix
      * (used by both continuous scroll mode and paged mode).
+     *
+     * Note: `GestureFrameLayout.dispatchDraw/dispatchTouchEvent` applies its matrix directly
+     * without translating by padding (child `v.left`/`v.top` already include parent padding),
+     * so we must NOT subtract `gfl.paddingLeft`/`paddingTop` separately.
      */
     private fun mapScreenPointToImageView(
         iv: SubsamplingScaleImageView,
@@ -1696,6 +1771,14 @@ class MangaReaderActivity : AppCompatActivity() {
         }
         gestureAncestors.reverse()
 
+        // Verify the outermost viewport actually covers the tapped screen coordinate so offscreen
+        // or clipped pages can never intercept taps meant for the active page.
+        val clipRoot: View = gestureAncestors.firstOrNull() ?: iv
+        val visRect = android.graphics.Rect()
+        if (!clipRoot.getGlobalVisibleRect(visRect) || !visRect.contains(rawX.toInt(), rawY.toInt())) {
+            return null
+        }
+
         val loc = IntArray(2)
         if (gestureAncestors.isEmpty()) {
             iv.getLocationOnScreen(loc)
@@ -1714,15 +1797,13 @@ class MangaReaderActivity : AppCompatActivity() {
 
         for (i in gestureAncestors.indices) {
             val gfl = gestureAncestors[i]
-            pt[0] -= gfl.paddingLeft.toFloat()
-            pt[1] -= gfl.paddingTop.toFloat()
-
             gfl.controller.state.get(mat)
             if (mat.invert(inv)) {
                 inv.mapPoints(pt)
             }
 
             // Advance from gfl's child space into the next child target's local layout space.
+            // `v.left` / `v.top` already include `gfl.paddingLeft` / `gfl.paddingTop`.
             val nextTarget: View = if (i + 1 < gestureAncestors.size) gestureAncestors[i + 1] else iv
             var offX = 0f
             var offY = 0f
@@ -1747,6 +1828,12 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun findTappedPageImageView(rawX: Float, rawY: Float): Triple<SubsamplingScaleImageView, Float, Float>? {
+        if (defaultSettings.layout == PAGED) {
+            val iv = findCurrentPageImageView() ?: return null
+            if (!iv.isReady) return null
+            val mapped = mapScreenPointToImageView(iv, rawX, rawY) ?: return null
+            return Triple(iv, mapped.first, mapped.second)
+        }
         for (iv in collectVisiblePageImageViews()) {
             if (!iv.isReady) continue
             val mapped = mapScreenPointToImageView(iv, rawX, rawY) ?: continue
@@ -1775,26 +1862,215 @@ class MangaReaderActivity : AppCompatActivity() {
         val viewH = root.height.toFloat()
         if (viewW <= 0f || viewH <= 0f) return false
 
-        // In paged mode with accidental-click guard on, reserve outer 16% edges for page turns
-        // ONLY when not zoomed in — when zoomed in, allow tapping bubbles anywhere on screen.
-        if (defaultSettings.layout == PAGED &&
+        // In paged mode with accidental-click guard on, the outer 16% edges turn pages, ONLY when
+        // not zoomed in (zoomed in, bubbles can be tapped anywhere). A tap there still opens the
+        // dictionary when it lands right on a detected character; anything else turns the page.
+        val edgeTap = defaultSettings.layout == PAGED &&
             !isReaderZoomedIn() &&
-            PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAccidentalClickGuard)
-        ) {
-            val relX = event.rawX / viewW
-            if (relX < 0.16f || relX > 0.84f) return false
-        }
+            PrefManager.getVal<Boolean>(PrefName.ImmersionMangaAccidentalClickGuard) &&
+            (event.rawX / viewW).let { it < 0.16f || it > 0.84f }
 
         val (imageView, localX, localY) = findTappedPageImageView(event.rawX, event.rawY) ?: return false
         val pageKey = imageView.getTag(R.id.imgProgCover) as? String ?: return false
         val filterFurigana = PrefManager.getVal<Boolean>(PrefName.ImmersionMangaFuriganaFilter)
-        val ocrResult = immersionOcrCache.get(pageKey, filterFurigana) ?: return false
 
-        val srcPoint = imageView.viewToSourceCoord(localX, localY)
-        val srcX = srcPoint?.x ?: ((localX / imageView.width.coerceAtLeast(1)) * ocrResult.imageWidth)
-        val srcY = srcPoint?.y ?: ((localY / imageView.height.coerceAtLeast(1)) * ocrResult.imageHeight)
+        // Reject if SubsamplingScaleImageView cannot map view->source accurately instead of
+        // falling back to a broken linear ratio that ignores letterboxing/zoom/pan.
+        val srcPoint = imageView.viewToSourceCoord(localX, localY) ?: return false
+        val ivSrcW = imageView.sWidth.takeIf { it > 0 } ?: return false
+        val ivSrcH = imageView.sHeight.takeIf { it > 0 } ?: return false
+        val rawOcrSource = getOcrSourceBitmapForView(imageView)
 
-        val hit = immersionOcrCache.hitTestSourcePoint(this, ocrResult, srcX, srcY) ?: return false
+        val ocrResult = immersionOcrCache.get(pageKey, filterFurigana)
+        if (edgeTap) {
+            // Page not read yet, or the tap is not on a character: a page turn.
+            ocrResult ?: return false
+            val ex = srcPoint.x * (ocrResult.imageWidth.toFloat() / ivSrcW.toFloat())
+            val ey = srcPoint.y * (ocrResult.imageHeight.toFloat() / ivSrcH.toFloat())
+            val onChar = ocrResult.bubbles.any { b ->
+                b.charBoxes.any { it.rect.contains(ex.toInt(), ey.toInt()) } ||
+                    b.furigana.any { it.boundingBox.contains(ex.toInt(), ey.toInt()) }
+            }
+            if (!onChar) return false
+        }
+        if (ocrResult == null) {
+            // Never silently fail on cache miss (evicted, still running, or cleared): run OCR
+            // on demand with a subtle non-blocking "Scanning…" indicator.
+            if (rawOcrSource == null || rawOcrSource.isRecycled) return false
+            val token = ++onDemandOcrToken
+            val tapRawY = event.rawY
+            val relSrcX = srcPoint.x / ivSrcW.toFloat()
+            val relSrcY = srcPoint.y / ivSrcH.toFloat()
+            isOcrLoading.value = true
+            binding.mangaReaderPopupOverlay.visibility = View.VISIBLE
+            activeOnDemandOcrJob?.cancel()
+            activeOnDemandOcrJob = scope.launch(Dispatchers.IO) {
+                var copied: Bitmap? = null
+                try {
+                    val (ocrBmp, shouldRecycle) = prepareOcrBitmap(rawOcrSource)
+                    if (shouldRecycle) copied = ocrBmp
+                    val freshResult = immersionOcrCache.getOrRecognize(pageKey, ocrBmp, filterFurigana)
+                    val ocrX = relSrcX * freshResult.imageWidth.toFloat()
+                    val ocrY = relSrcY * freshResult.imageHeight.toFloat()
+                    withContext(Dispatchers.Main) {
+                        if (token != onDemandOcrToken || isFinishing || isDestroyed) return@withContext
+                        isOcrLoading.value = false
+                        val opened = openLookupFromOcrResult(
+                            pageKey = pageKey,
+                            ocrResult = freshResult,
+                            ocrX = ocrX,
+                            ocrY = ocrY,
+                            rawOcrSource = rawOcrSource,
+                            tapRawY = tapRawY,
+                            viewH = viewH,
+                            filterFurigana = filterFurigana,
+                        )
+                        if (!opened && activeMangaPopupState.value == null) {
+                            binding.mangaReaderPopupOverlay.visibility = View.GONE
+                        }
+                    }
+                } catch (e: Throwable) {
+                    ani.dantotsu.util.Logger.log("MangaOCR: on-demand recognition failed: ${e.javaClass.simpleName}: ${e.message}")
+                    withContext(Dispatchers.Main) {
+                        if (token == onDemandOcrToken) {
+                            isOcrLoading.value = false
+                            if (activeMangaPopupState.value == null) {
+                                binding.mangaReaderPopupOverlay.visibility = View.GONE
+                            }
+                        }
+                    }
+                } finally {
+                    copied?.let { if (!it.isRecycled) it.recycle() }
+                }
+            }
+            return true
+        }
+
+        val ocrX = srcPoint.x * (ocrResult.imageWidth.toFloat() / ivSrcW.toFloat())
+        val ocrY = srcPoint.y * (ocrResult.imageHeight.toFloat() / ivSrcH.toFloat())
+        return openLookupFromOcrResult(
+            pageKey = pageKey,
+            ocrResult = ocrResult,
+            ocrX = ocrX,
+            ocrY = ocrY,
+            rawOcrSource = rawOcrSource,
+            tapRawY = event.rawY,
+            viewH = viewH,
+            filterFurigana = filterFurigana,
+        )
+    }
+
+    /**
+     * A tap that hit no detected text, but landed inside a speech balloon that page OCR missed
+     * entirely: the balloon is read on its own and added to the page, and the popup opens only if
+     * the tap is on one of its words. A tap in the empty space of a balloon whose text was
+     * detected opens nothing, so only words open the popup. Returns false when the tap is not
+     * inside such a balloon, so it acts as a normal tap.
+     */
+    private fun openLookupFromBalloon(
+        pageKey: String,
+        ocrResult: ani.dantotsu.immersion.PageOcrResult,
+        ocrX: Float,
+        ocrY: Float,
+        rawOcrSource: Bitmap?,
+        tapRawY: Float,
+        viewH: Float,
+        filterFurigana: Boolean,
+    ): Boolean {
+        val src = rawOcrSource?.takeIf { !it.isRecycled } ?: return false
+        val sx = src.width.toFloat() / ocrResult.imageWidth.coerceAtLeast(1)
+        val sy = src.height.toFloat() / ocrResult.imageHeight.coerceAtLeast(1)
+        val balloon = ImmersionOcrHelper.findBalloonAt(src, (ocrX * sx).toInt(), (ocrY * sy).toInt())
+        ani.dantotsu.util.Logger.log("MangaOCR: tap (${ocrX.toInt()},${ocrY.toInt()}) hit no text; balloon=${balloon?.toShortString()}")
+        if (balloon == null) {
+            // Narration outside any balloon: a tap on a column page OCR missed (最近 beside
+            // はじめてわかったんじゃ) opens the detected text right next to it, whose refine step
+            // takes in neighbouring columns.
+            if (!ImmersionOcrHelper.isInkAt(src, (ocrX * sx).toInt(), (ocrY * sy).toInt())) return false
+            val near = ocrResult.bubbles.mapNotNull { b ->
+                val sizes = b.charBoxes.map { maxOf(it.rect.width(), it.rect.height()) }.sorted()
+                val charSize = (sizes.getOrNull(sizes.size / 2) ?: return@mapNotNull null).toFloat()
+                val reach = android.graphics.RectF(b.boundingBox).apply {
+                    if (b.isVertical) inset(-charSize * 2.2f, -charSize * 0.6f) else inset(-charSize * 0.6f, -charSize * 2.2f)
+                }
+                if (!reach.contains(ocrX, ocrY)) return@mapNotNull null
+                b.charBoxes.minOfOrNull { cb ->
+                    val dx = cb.rect.exactCenterX() - ocrX
+                    val dy = cb.rect.exactCenterY() - ocrY
+                    dx * dx + dy * dy
+                }?.let { b to it }
+            }.minByOrNull { it.second }?.first ?: return false
+            val box = near.charBoxes.minByOrNull { cb ->
+                val dx = cb.rect.exactCenterX() - ocrX
+                val dy = cb.rect.exactCenterY() - ocrY
+                dx * dx + dy * dy
+            } ?: return false
+            return openLookupFromOcrResult(
+                pageKey, ocrResult, box.rect.exactCenterX(), box.rect.exactCenterY(), rawOcrSource, tapRawY, viewH,
+                filterFurigana, allowBalloonFallback = false,
+            )
+        }
+        val balloonInOcr = android.graphics.Rect(
+            (balloon.left / sx).toInt(), (balloon.top / sy).toInt(), (balloon.right / sx).toInt(), (balloon.bottom / sy).toInt(),
+        )
+        val detected = ocrResult.bubbles.firstOrNull { android.graphics.Rect.intersects(it.boundingBox, balloonInOcr) }
+        if (detected != null) {
+            // The balloon's text was detected. A tap on ink is a word page OCR missed (a whole
+            // column, like 俺達が): open the balloon's bubble, whose refine step reads all its ink.
+            // A tap on empty space opens nothing, so only words open the popup.
+            if (!ImmersionOcrHelper.isInkAt(src, (ocrX * sx).toInt(), (ocrY * sy).toInt())) return false
+            val box = detected.charBoxes.minByOrNull { cb ->
+                val dx = cb.rect.exactCenterX() - ocrX
+                val dy = cb.rect.exactCenterY() - ocrY
+                dx * dx + dy * dy
+            } ?: return false
+            return openLookupFromOcrResult(
+                pageKey, ocrResult, box.rect.exactCenterX(), box.rect.exactCenterY(), rawOcrSource, tapRawY, viewH,
+                filterFurigana, allowBalloonFallback = false,
+            )
+        }
+        val token = ++onDemandOcrToken
+        isOcrLoading.value = true
+        binding.mangaReaderPopupOverlay.visibility = View.VISIBLE
+        activeOnDemandOcrJob?.cancel()
+        activeOnDemandOcrJob = scope.launch(Dispatchers.IO) {
+            val bubble = runCatching {
+                ImmersionOcrHelper.recognizeBalloon(this@MangaReaderActivity, src, balloon, filterFurigana, 1f / sx, 1f / sy)
+            }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (token != onDemandOcrToken || isFinishing || isDestroyed) return@withContext
+                isOcrLoading.value = false
+                val opened = bubble != null && run {
+                    val updated = ocrResult.copy(bubbles = ocrResult.bubbles + bubble)
+                    immersionOcrCache.put(pageKey, updated)
+                    openLookupFromOcrResult(
+                        pageKey, updated, ocrX, ocrY, rawOcrSource, tapRawY, viewH, filterFurigana,
+                        allowBalloonFallback = false,
+                    )
+                }
+                if (!opened && activeMangaPopupState.value == null) {
+                    binding.mangaReaderPopupOverlay.visibility = View.GONE
+                }
+            }
+        }
+        return true
+    }
+
+    private fun openLookupFromOcrResult(
+        pageKey: String,
+        ocrResult: ani.dantotsu.immersion.PageOcrResult,
+        ocrX: Float,
+        ocrY: Float,
+        rawOcrSource: Bitmap?,
+        tapRawY: Float,
+        viewH: Float,
+        filterFurigana: Boolean,
+        allowBalloonFallback: Boolean = true,
+    ): Boolean {
+        val hit = immersionOcrCache.hitTestSourcePoint(this, ocrResult, ocrX, ocrY)
+            ?: return allowBalloonFallback && openLookupFromBalloon(
+                pageKey, ocrResult, ocrX, ocrY, rawOcrSource, tapRawY, viewH, filterFurigana,
+            )
 
         ani.dantotsu.util.Logger.log(
             "MangaOCR: tap hit '${hit.sentence.substring(hit.startOffset, hit.endOffset)}' in '${hit.sentence}' (furi=${hit.isFuriganaHit}, rubies=${hit.furiganaReadings})"
@@ -1807,18 +2083,28 @@ class MangaReaderActivity : AppCompatActivity() {
             media.userPreferredName
         }
 
+        // Prepare a bitmap matching OCR coordinate space (zero copy when already same size).
+        val pageBitmap = rawOcrSource?.takeIf { !it.isRecycled }
+        val (coordBitmap, ownsCoordBitmap) = if (pageBitmap != null &&
+            (pageBitmap.width != ocrResult.imageWidth || pageBitmap.height != ocrResult.imageHeight)
+        ) {
+            runCatching {
+                Bitmap.createScaledBitmap(pageBitmap, ocrResult.imageWidth, ocrResult.imageHeight, true) to true
+            }.getOrDefault(pageBitmap to false)
+        } else {
+            pageBitmap to false
+        }
+
         // Capture a clean panel crop around the tapped bubble for 1-tap Anki mining.
-        val pageBitmap = (imageView.getTag(R.id.imgProgImageNoGestures) as? Bitmap)
-            ?: (imageView.parent as? View)?.getTag(R.id.imgProgImageNoGestures) as? Bitmap
-        val screenshotPath = if (pageBitmap != null && !pageBitmap.isRecycled) {
-            val pad = (pageBitmap.width * 0.12f).toInt().coerceAtLeast(60)
-            val cropLeft = (hit.bubble.boundingBox.left - pad).coerceIn(0, (pageBitmap.width - 1).coerceAtLeast(0))
-            val cropTop = (hit.bubble.boundingBox.top - pad).coerceIn(0, (pageBitmap.height - 1).coerceAtLeast(0))
-            val cropRight = (hit.bubble.boundingBox.right + pad).coerceIn(cropLeft + 1, pageBitmap.width)
-            val cropBottom = (hit.bubble.boundingBox.bottom + pad).coerceIn(cropTop + 1, pageBitmap.height)
+        val screenshotPath = if (coordBitmap != null && !coordBitmap.isRecycled) {
+            val pad = (coordBitmap.width * 0.12f).toInt().coerceAtLeast(60)
+            val cropLeft = (hit.bubble.boundingBox.left - pad).coerceIn(0, (coordBitmap.width - 1).coerceAtLeast(0))
+            val cropTop = (hit.bubble.boundingBox.top - pad).coerceIn(0, (coordBitmap.height - 1).coerceAtLeast(0))
+            val cropRight = (hit.bubble.boundingBox.right + pad).coerceIn(cropLeft + 1, coordBitmap.width)
+            val cropBottom = (hit.bubble.boundingBox.bottom + pad).coerceIn(cropTop + 1, coordBitmap.height)
             runCatching {
                 val cropped = Bitmap.createBitmap(
-                    pageBitmap,
+                    coordBitmap,
                     cropLeft,
                     cropTop,
                     (cropRight - cropLeft).coerceAtLeast(1),
@@ -1827,7 +2113,7 @@ class MangaReaderActivity : AppCompatActivity() {
                 try {
                     AnkiDroidExporter.saveScreenshot(this, cropped)
                 } finally {
-                    if (cropped !== pageBitmap) cropped.recycle()
+                    if (cropped !== coordBitmap) cropped.recycle()
                 }
             }.getOrNull()
         } else null
@@ -1836,16 +2122,16 @@ class MangaReaderActivity : AppCompatActivity() {
         val cacheKey = "$pageKey|${hit.bubble.boundingBox.toShortString()}|$filterFurigana|$engine"
         val canRefine = !hit.isFuriganaHit &&
             engine != ImmersionOcrHelper.ENGINE_MLKIT_FAST &&
-            pageBitmap != null && !pageBitmap.isRecycled
+            coordBitmap != null && !coordBitmap.isRecycled
         val cachedRefined = if (canRefine) refinedBubbleCache[cacheKey] else null
 
         val initialSentence: String
         val initialTokens: List<ani.dantotsu.immersion.SubtitleToken>
         val initialStart: Int
         val initialEnd: Int
-        if (!cachedRefined.isNullOrBlank() && cachedRefined != hit.sentence) {
-            val mapped = mapTapToRefinedSentence(cachedRefined, hit.sentence, hit.startOffset)
-            initialSentence = cachedRefined
+        if (cachedRefined != null && cachedRefined.text.isNotBlank() && cachedRefined.text != hit.sentence) {
+            val mapped = mapTapToRefinedResult(cachedRefined, hit, ocrX, ocrY)
+            initialSentence = cachedRefined.text
             initialTokens = mapped.first
             initialStart = mapped.second
             initialEnd = mapped.third
@@ -1858,9 +2144,10 @@ class MangaReaderActivity : AppCompatActivity() {
         lastRefinedBubbleSentence = initialSentence
 
         val popupStyle = PrefManager.getVal<Int>(PrefName.ImmersionPopupStyle)
+        var launchedAsyncJob = false
         if (popupStyle == 0) {
             // Position compact Yomitan popup opposite the tapped speech bubble so the text stays visible.
-            mangaPopupAtTop.value = event.rawY > viewH * 0.52f
+            mangaPopupAtTop.value = tapRawY > viewH * 0.52f
             val shownState = CompactPopupState(
                 sentence = initialSentence,
                 startOffset = initialStart,
@@ -1876,65 +2163,81 @@ class MangaReaderActivity : AppCompatActivity() {
             activeMangaPopupState.value = shownState
             binding.mangaReaderPopupOverlay.visibility = View.VISIBLE
 
-            if (canRefine && cachedRefined == null && pageBitmap != null) {
+            if (canRefine && cachedRefined == null && coordBitmap != null) {
+                launchedAsyncJob = true
                 activeRefineJob?.cancel()
                 activeRefineJob = scope.launch(Dispatchers.IO) {
-                    val refined = ImmersionOcrHelper.refineMangaBubble(
-                        context = this@MangaReaderActivity,
-                        pageBitmap = pageBitmap,
-                        bubble = hit.bubble,
-                        filterFurigana = filterFurigana,
-                        engine = engine,
-                    )
-                    if (refined.isNotBlank()) {
-                        refinedBubbleCache[cacheKey] = refined
-                        if (refined != hit.sentence) {
-                            val (newTokens, newStart, newEnd) = mapTapToRefinedSentence(
-                                refined,
-                                hit.sentence,
-                                hit.startOffset,
-                            )
-                            withContext(Dispatchers.Main) {
-                                // Only update in-place if the user is still viewing this exact tap's popup.
-                                if (activeMangaPopupState.value === shownState) {
-                                    lastRefinedBubbleSentence = refined
-                                    activeMangaPopupState.value = shownState.copy(
-                                        sentence = refined,
-                                        startOffset = newStart,
-                                        endOffset = newEnd,
-                                        bubbleTokens = newTokens,
-                                    )
+                    try {
+                        val refined = ImmersionOcrHelper.refineMangaBubbleDetailed(
+                            context = this@MangaReaderActivity,
+                            pageBitmap = coordBitmap,
+                            bubble = hit.bubble,
+                            filterFurigana = filterFurigana,
+                            engine = engine,
+                        )
+                        if (refined.text.isNotBlank()) {
+                            refinedBubbleCache[cacheKey] = refined
+                            if (refined.text != hit.sentence) {
+                                val (newTokens, newStart, newEnd) = mapTapToRefinedResult(
+                                    refined,
+                                    hit,
+                                    ocrX,
+                                    ocrY,
+                                )
+                                withContext(Dispatchers.Main) {
+                                    // Only update in-place if the user is still viewing this exact tap's popup.
+                                    if (activeMangaPopupState.value === shownState) {
+                                        lastRefinedBubbleSentence = refined.text
+                                        activeMangaPopupState.value = shownState.copy(
+                                            sentence = refined.text,
+                                            startOffset = newStart,
+                                            endOffset = newEnd,
+                                            bubbleTokens = newTokens,
+                                        )
+                                    }
                                 }
                             }
                         }
+                    } finally {
+                        if (ownsCoordBitmap && !coordBitmap.isRecycled) coordBitmap.recycle()
                     }
                 }
             }
         } else {
-            if (canRefine && cachedRefined == null && pageBitmap != null) {
+            if (canRefine && cachedRefined == null && coordBitmap != null) {
+                launchedAsyncJob = true
                 activeRefineJob?.cancel()
                 activeRefineJob = scope.launch(Dispatchers.IO) {
-                    val refined = ImmersionOcrHelper.refineMangaBubble(
-                        context = this@MangaReaderActivity,
-                        pageBitmap = pageBitmap,
-                        bubble = hit.bubble,
-                        filterFurigana = filterFurigana,
-                        engine = engine,
-                    )
-                    val finalSentence = refined.ifBlank { hit.sentence }
-                    refinedBubbleCache[cacheKey] = finalSentence
-                    val (_, newStart, newEnd) = mapTapToRefinedSentence(finalSentence, hit.sentence, hit.startOffset)
-                    withContext(Dispatchers.Main) {
-                        if (!isFinishing && !isDestroyed) {
-                            DictionaryLookupSheet.newInstance(
-                                sentence = finalSentence,
-                                startOffset = newStart,
-                                endOffset = newEnd,
-                                sourceTitle = title,
-                                clipWindow = "p.${currentChapterPage}",
-                                screenshotPath = screenshotPath,
-                            ).show(supportFragmentManager, "DictionaryLookupSheet")
+                    try {
+                        val refined = ImmersionOcrHelper.refineMangaBubbleDetailed(
+                            context = this@MangaReaderActivity,
+                            pageBitmap = coordBitmap,
+                            bubble = hit.bubble,
+                            filterFurigana = filterFurigana,
+                            engine = engine,
+                        )
+                        val finalSentence = refined.text.ifBlank { hit.sentence }
+                        refinedBubbleCache[cacheKey] = refined.copy(text = finalSentence)
+                        val (_, newStart, newEnd) = mapTapToRefinedResult(
+                            refined.copy(text = finalSentence),
+                            hit,
+                            ocrX,
+                            ocrY,
+                        )
+                        withContext(Dispatchers.Main) {
+                            if (!isFinishing && !isDestroyed) {
+                                DictionaryLookupSheet.newInstance(
+                                    sentence = finalSentence,
+                                    startOffset = newStart,
+                                    endOffset = newEnd,
+                                    sourceTitle = title,
+                                    clipWindow = "p.${currentChapterPage}",
+                                    screenshotPath = screenshotPath,
+                                ).show(supportFragmentManager, "DictionaryLookupSheet")
+                            }
                         }
+                    } finally {
+                        if (ownsCoordBitmap && !coordBitmap.isRecycled) coordBitmap.recycle()
                     }
                 }
             } else {
@@ -1948,32 +2251,99 @@ class MangaReaderActivity : AppCompatActivity() {
                 ).show(supportFragmentManager, "DictionaryLookupSheet")
             }
         }
+        if (!launchedAsyncJob && ownsCoordBitmap && coordBitmap != null && !coordBitmap.isRecycled) {
+            coordBitmap.recycle()
+        }
         return true
     }
 
     /**
-     * Re-tokenizes a refined speech-bubble string and maps the originally tapped character offset
-     * proportionally onto the matching word token in the refined text.
+     * Anchors the user's tap onto the refined speech-bubble text:
+     * 1. When the refined result carries `charBoxes`, projects `(ocrX, ocrY)` into crop space
+     *    and hit-tests the exact tapped glyph directly.
+     * 2. For text-only backends (e.g. Gemini Vision), anchors via exact/fuzzy token matching and
+     *    surrounding character-overlap similarity rather than blind proportional offset ratios.
      */
-    private fun mapTapToRefinedSentence(
+    private fun mapTapToRefinedResult(
+        refinedResult: ani.dantotsu.immersion.RefinedBubbleResult,
+        hit: MangaOcrTapHit,
+        ocrX: Float,
+        ocrY: Float,
+    ): Triple<List<ani.dantotsu.immersion.SubtitleToken>, Int, Int> {
+        val refinedBubble = refinedResult.bubble
+        if (refinedBubble != null && refinedBubble.mainText == refinedResult.text) {
+            val cropX = (ocrX - refinedResult.cropLeft) * refinedResult.scaleX
+            val cropY = (ocrY - refinedResult.cropTop) * refinedResult.scaleY
+            immersionOcrCache.hitTestRefinedBubblePoint(this, refinedBubble, cropX, cropY)?.let {
+                return it
+            }
+        }
+        return mapTapOffsetByFuzzyMatch(
+            refined = refinedResult.text,
+            original = hit.sentence,
+            originalStartOffset = hit.startOffset,
+            originalEndOffset = hit.endOffset,
+        )
+    }
+
+    private fun mapTapOffsetByFuzzyMatch(
         refined: String,
         original: String,
         originalStartOffset: Int,
+        originalEndOffset: Int,
     ): Triple<List<ani.dantotsu.immersion.SubtitleToken>, Int, Int> {
         val tokens = JapaneseLookupEngine.tokenize(this, refined)
-        val ratio = if (original.isNotEmpty()) {
-            (originalStartOffset.toFloat() / original.length.toFloat()).coerceIn(0f, 1f)
-        } else {
-            0f
+        if (refined.isEmpty() || tokens.isEmpty()) {
+            return Triple(tokens, 0, refined.length)
         }
-        val approxIdx = (ratio * refined.length).toInt().coerceIn(0, (refined.length - 1).coerceAtLeast(0))
-        val matched = tokens.firstOrNull { approxIdx in it.start until it.end && it.isWord }
-            ?: tokens.firstOrNull { approxIdx in it.start until it.end }
-            ?: tokens.filter { it.isWord }.minByOrNull { kotlin.math.abs(it.start - approxIdx) }
-            ?: tokens.firstOrNull()
-        val start = matched?.start ?: approxIdx
-        val end = matched?.end ?: (approxIdx + 1).coerceAtMost(refined.length)
-        return Triple(tokens, start, end)
+        val safeStart = originalStartOffset.coerceIn(0, original.length)
+        val safeEnd = originalEndOffset.coerceIn(safeStart, original.length)
+        val origWord = original.substring(safeStart, safeEnd)
+        val origPrefix = original.substring((safeStart - 3).coerceAtLeast(0), safeStart)
+        val origSuffix = original.substring(safeEnd, (safeEnd + 3).coerceAtMost(original.length))
+        val approxRatio = if (original.isNotEmpty()) safeStart.toFloat() / original.length.toFloat() else 0f
+
+        val wordTokens = tokens.filter { it.isWord }.ifEmpty { tokens }
+        val scored = wordTokens.maxByOrNull { tok ->
+            var score = 0f
+            // Exact or substring match on the originally tapped word
+            when {
+                origWord.isNotEmpty() && tok.text == origWord -> score += 100f
+                origWord.isNotEmpty() && (tok.text.contains(origWord) || origWord.contains(tok.text)) -> {
+                    score += 55f * (minOf(tok.text.length, origWord.length).toFloat() / maxOf(tok.text.length, origWord.length).coerceAtLeast(1))
+                }
+                origWord.isNotEmpty() -> {
+                    val shared = tok.text.count { it in origWord }
+                    score += shared * 12f
+                }
+            }
+            // Local prefix/suffix context match (breaks ties when a word appears twice)
+            val refPrefix = refined.substring((tok.start - 3).coerceAtLeast(0), tok.start)
+            val refSuffix = refined.substring(tok.end, (tok.end + 3).coerceAtMost(refined.length))
+            score += commonCharOverlap(origPrefix, refPrefix) * 14f
+            score += commonCharOverlap(origSuffix, refSuffix) * 14f
+            // Mild positional tie-breaker
+            val tokRatio = tok.start.toFloat() / refined.length.toFloat()
+            score -= kotlin.math.abs(tokRatio - approxRatio) * 10f
+            score
+        } ?: wordTokens.first()
+
+        return Triple(tokens, scored.start, scored.end)
+    }
+
+    private fun commonCharOverlap(a: String, b: String): Int {
+        if (a.isEmpty() || b.isEmpty()) return 0
+        val counts = HashMap<Char, Int>()
+        for (c in a) counts[c] = (counts[c] ?: 0) + 1
+        var hits = 0
+        for (c in b) {
+            val left = counts[c] ?: 0
+            if (left > 0) {
+                hits++
+                counts[c] = left - 1
+            }
+        }
+        return hits
     }
 
     fun handleController(shouldShow: Boolean? = null, event: MotionEvent? = null) {

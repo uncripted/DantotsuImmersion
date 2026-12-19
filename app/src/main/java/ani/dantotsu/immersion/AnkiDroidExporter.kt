@@ -5,12 +5,16 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.core.content.FileProvider
 import ani.dantotsu.copyToClipboard
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.util.Logger
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 
 data class MinedCard(
     val expression: String,
@@ -22,6 +26,7 @@ data class MinedCard(
     val sourceTitle: String? = null,
     val clipWindow: String? = null,
     val screenshotPath: String? = null,
+    val sentenceAudioPath: String? = null,
     val frequencyDisplay: String? = null,
     val matchedSurface: String? = null,
     val dictionaryTitle: String? = null,
@@ -86,6 +91,107 @@ object AnkiDroidExporter {
         }
     }
 
+    /**
+     * Extracts a compact MP3 (falling back to M4A) sentence audio clip from a local file or HTTP
+     * video stream using FFmpegKit. Safe to call on Dispatchers.IO.
+     */
+    fun extractSentenceAudio(
+        context: Context,
+        mediaUrl: String,
+        headers: Map<String, String>,
+        startMs: Long,
+        endMs: Long,
+    ): String? {
+        val cleanUrl = mediaUrl.trim()
+        if (cleanUrl.isEmpty() || endMs <= startMs) return null
+
+        val dir = File(context.filesDir, "immersion_media").apply { mkdirs() }
+        val clampedStartMs = startMs.coerceAtLeast(0L)
+        val durationSec = ((endMs - clampedStartMs).coerceIn(500L, 25_000L)) / 1000.0
+        val startSec = clampedStartMs / 1000.0
+        val ts = System.currentTimeMillis()
+        val isHttp = cleanUrl.startsWith("http://", ignoreCase = true) ||
+            cleanUrl.startsWith("https://", ignoreCase = true)
+
+        val mp3File = File(dir, "audio_$ts.mp3")
+        val mp3Args = buildAudioArgs(cleanUrl, headers, isHttp, startSec, durationSec, mp3File.absolutePath, useAacFallback = false)
+        if (runFfmpegAudio(mp3Args, mp3File)) {
+            return mp3File.absolutePath
+        }
+        runCatching { mp3File.delete() }
+
+        val m4aFile = File(dir, "audio_$ts.m4a")
+        val m4aArgs = buildAudioArgs(cleanUrl, headers, isHttp, startSec, durationSec, m4aFile.absolutePath, useAacFallback = true)
+        if (runFfmpegAudio(m4aArgs, m4aFile)) {
+            return m4aFile.absolutePath
+        }
+        runCatching { m4aFile.delete() }
+        return null
+    }
+
+    private fun buildAudioArgs(
+        url: String,
+        headers: Map<String, String>,
+        isHttp: Boolean,
+        startSec: Double,
+        durationSec: Double,
+        outPath: String,
+        useAacFallback: Boolean,
+    ): Array<String> = buildList {
+        add("-y")
+        if (isHttp && headers.isNotEmpty()) {
+            val headerBlob = headers.entries.joinToString("\r\n") { "${it.key}: ${it.value}" } + "\r\n"
+            add("-headers")
+            add(headerBlob)
+        }
+        if (isHttp) {
+            add("-reconnect")
+            add("1")
+            add("-reconnect_streamed")
+            add("1")
+            add("-reconnect_delay_max")
+            add("2")
+        }
+        add("-ss")
+        add(String.format(Locale.ROOT, "%.3f", startSec))
+        add("-i")
+        add(url)
+        add("-t")
+        add(String.format(Locale.ROOT, "%.3f", durationSec))
+        add("-vn")
+        add("-ac")
+        add("1")
+        add("-ar")
+        add("24000")
+        if (useAacFallback) {
+            add("-c:a")
+            add("aac")
+            add("-b:a")
+            add("64k")
+        } else {
+            add("-c:a")
+            add("libmp3lame")
+            add("-b:a")
+            add("64k")
+        }
+        add(outPath)
+    }.toTypedArray()
+
+    private fun runFfmpegAudio(args: Array<String>, outFile: File): Boolean {
+        return try {
+            val session = FFmpegKit.executeWithArguments(args)
+            val rc = session.getReturnCode()
+            val ok = ReturnCode.isSuccess(rc) && outFile.exists() && outFile.length() > 256L
+            if (!ok) {
+                Logger.log("AnkiDroidExporter: audio extract failed (rc=$rc): ${session.getOutput()?.takeLast(240)}")
+            }
+            ok
+        } catch (e: Exception) {
+            Logger.log("AnkiDroidExporter: audio extract error: ${e.message}")
+            false
+        }
+    }
+
     fun detectModelFieldNames(context: Context): List<String> {
         val preferred = PrefManager.getVal<String>(PrefName.ImmersionAnkiModel).trim()
         return runCatching {
@@ -136,7 +242,12 @@ object AnkiDroidExporter {
             val (modelId, realFieldNames) = modelDetails
 
             val ankiMediaName = card.screenshotPath?.let { uploadMediaToAnki(context, File(it)) }
-            val fields = buildFieldsForModel(card, realFieldNames, ankiMediaName)
+            val ankiAudioName = card.sentenceAudioPath?.let { uploadMediaToAnki(context, File(it)) }
+                ?: card.sentenceAudioFileName
+            val cardWithMedia = card.copy(
+                sentenceAudioFileName = ankiAudioName,
+            )
+            val fields = buildFieldsForModel(cardWithMedia, realFieldNames, ankiMediaName)
             val cv = ContentValues().apply {
                 put("mid", modelId)
                 put("flds", fields.joinToString("\u001F"))
@@ -157,15 +268,35 @@ object AnkiDroidExporter {
     }
 
     private fun uploadMediaToAnki(context: Context, file: File): String? {
-        if (!file.exists()) return null
-        return runCatching {
+        if (!file.exists() || file.length() <= 0L) return null
+        return try {
+            val contentUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.provider",
+                file,
+            )
+            val targetPackages = linkedSetOf("com.ichi2.anki").apply {
+                context.packageManager.resolveContentProvider(ANKI_AUTHORITY, 0)?.packageName?.let { add(it) }
+            }
+            targetPackages.forEach { pkg ->
+                runCatching {
+                    context.grantUriPermission(pkg, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
             val cv = ContentValues().apply {
-                put("file_uri", Uri.fromFile(file).toString())
+                put("file_uri", contentUri.toString())
                 put("preferred_name", file.nameWithoutExtension)
             }
             val uri = context.contentResolver.insert(MEDIA_URI, cv)
-            uri?.lastPathSegment ?: file.name
-        }.getOrNull()
+            val storedName = uri?.lastPathSegment?.takeIf { it.isNotBlank() }
+            if (storedName == null) {
+                Logger.log("AnkiDroidExporter: media upload returned null uri for ${file.name}")
+            }
+            storedName
+        } catch (e: Exception) {
+            Logger.log("AnkiDroidExporter: media upload failed for ${file.name}: ${e.message}")
+            null
+        }
     }
 
     private fun findOrCreateDeckId(resolver: android.content.ContentResolver, deckName: String): Long? {
@@ -242,6 +373,9 @@ object AnkiDroidExporter {
         }
         if (!mediaFileName.isNullOrBlank()) {
             append("<br><img src=\"$mediaFileName\">")
+        }
+        if (!card.sentenceAudioFileName.isNullOrBlank()) {
+            append("<br>[sound:${card.sentenceAudioFileName}]")
         }
         val meta = listOfNotNull(card.sourceTitle?.takeIf { it.isNotBlank() }, card.clipWindow?.takeIf { it.isNotBlank() })
             .joinToString(" • ")

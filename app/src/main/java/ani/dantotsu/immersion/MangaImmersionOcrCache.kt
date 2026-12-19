@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.graphics.RectF
+import ani.dantotsu.settings.saving.PrefManager
+import ani.dantotsu.settings.saving.PrefName
 import kotlinx.coroutines.CompletableDeferred
 import java.util.concurrent.ConcurrentHashMap
 
@@ -29,7 +31,7 @@ data class MangaOcrTapHit(
  * with in-flight deduplication and source-coordinate hit-testing for accurate on-click lookup
  * across vertical scroll, paged, dual-page, and zoomed views.
  */
-class MangaImmersionOcrCache(private val maxEntries: Int = 10) {
+class MangaImmersionOcrCache(private val maxEntries: Int = 30) {
     private val cache = object : LinkedHashMap<String, PageOcrResult>(maxEntries, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PageOcrResult>?): Boolean =
             size > maxEntries
@@ -65,7 +67,13 @@ class MangaImmersionOcrCache(private val maxEntries: Int = 10) {
         if (existing != null) return existing.await()
 
         return try {
-            val bubbles = ImmersionOcrHelper.recognizeMangaPage(bitmap, filterFurigana)
+            val useLensPage = PrefManager.getVal<Int>(PrefName.ImmersionMangaOcrEngine) == ImmersionOcrHelper.ENGINE_GOOGLE_LENS &&
+                PrefManager.getVal<Boolean>(PrefName.ImmersionMangaLensFullPage)
+            val bubbles = ImmersionOcrHelper.dropGhostBubbles(
+                bitmap,
+                (if (useLensPage) ImmersionOcrHelper.recognizeMangaPageWithLens(bitmap, filterFurigana) else null)
+                    ?: ImmersionOcrHelper.recognizeMangaPage(bitmap, filterFurigana),
+            )
             val result = PageOcrResult(
                 imageWidth = bitmap.width,
                 imageHeight = bitmap.height,
@@ -107,29 +115,7 @@ class MangaImmersionOcrCache(private val maxEntries: Int = 10) {
         val glyphPad = 10f * scaleUnit
         val bubbleFallbackDistSq = (26f * scaleUnit) * (26f * scaleUnit)
 
-        // 1. Direct tap on a separated furigana ruby box -> look up the furigana reading cleanly as a normal word.
-        for (bubble in result.bubbles) {
-            for (furi in bubble.furigana) {
-                val r = expandedRect(furi.boundingBox, furiganaPad)
-                if (r.contains(srcX, srcY)) {
-                    val furiTokens = JapaneseLookupEngine.tokenize(context, furi.reading)
-                    val firstTok = furiTokens.firstOrNull { it.isWord }
-                    val start = firstTok?.start ?: 0
-                    val end = firstTok?.end ?: furi.reading.length
-                    return MangaOcrTapHit(
-                        bubble = bubble,
-                        sentence = furi.reading,
-                        startOffset = start,
-                        endOffset = end,
-                        isFuriganaHit = true,
-                        furiganaReadings = bubble.furigana.map { it.reading }.distinct(),
-                        bubbleTokens = furiTokens,
-                    )
-                }
-            }
-        }
-
-        // 2. Direct hit on a main-text glyph box (strictly prevents accidental blank-space clicks).
+        // 1. Nearest main-text glyph whose padded box holds the tap.
         var matchedBubble: MangaOcrBubble? = null
         var matchedCharIndex = -1
         var bestDistSq = Float.MAX_VALUE
@@ -153,7 +139,21 @@ class MangaImmersionOcrCache(private val maxEntries: Int = 10) {
             }
         }
 
+        // 2. A tap on a furigana ruby opens its whole bubble with the word the ruby annotates
+        // selected (助ける for たす), not the bare ruby, so the sentence is never lost. The reading
+        // stays one tap away in the popup's ruby chips.
+        if (matchedBubble == null) {
+            for (bubble in result.bubbles) {
+                val furi = bubble.furigana.firstOrNull { expandedRect(it.boundingBox, furiganaPad).contains(srcX, srcY) }
+                    ?: continue
+                matchedBubble = bubble
+                matchedCharIndex = furi.anchorCharIndex
+                break
+            }
+        }
+
         // 3. Soft fallback only if tap landed strictly inside a bubble rect & close to a glyph.
+        // Taps in the empty space between columns open nothing: only words open the popup.
         if (matchedBubble == null) {
             for (bubble in result.bubbles) {
                 if (!expandedRect(bubble.boundingBox, 6f * scaleUnit).contains(srcX, srcY)) continue
@@ -196,6 +196,53 @@ class MangaImmersionOcrCache(private val maxEntries: Int = 10) {
             isFuriganaHit = false,
             furiganaReadings = bubble.furigana.map { it.reading }.distinct(),
             bubbleTokens = tokens,
+        )
+    }
+
+    /**
+     * Resolves a crop-space coordinate `(cropX, cropY)` directly against a refined bubble's
+     * `charBoxes`, returning `(tokens, startOffset, endOffset)` or `null` if no glyph is close.
+     */
+    fun hitTestRefinedBubblePoint(
+        context: Context,
+        bubble: MangaOcrBubble,
+        cropX: Float,
+        cropY: Float,
+    ): Triple<List<SubtitleToken>, Int, Int>? {
+        if (bubble.mainText.isBlank() || bubble.charBoxes.isEmpty()) return null
+        val best = bubble.charBoxes.minByOrNull { cb ->
+            val dx = cropX - cb.rect.centerX()
+            val dy = cropY - cb.rect.centerY()
+            dx * dx + dy * dy
+        } ?: return null
+        val charSize = bubble.charBoxes
+            .map { kotlin.math.max(it.rect.width(), it.rect.height()) }
+            .filter { it > 0 }
+            .sorted()
+            .let { if (it.isEmpty()) 40 else it[it.size / 2] }
+            .toFloat()
+        val maxDist = (charSize * 2.5f).coerceAtLeast(48f)
+        val dx = cropX - best.rect.centerX()
+        val dy = cropY - best.rect.centerY()
+        if (dx * dx + dy * dy > maxDist * maxDist) return null
+
+        val safeIdx = best.charIndex.coerceIn(0, (bubble.mainText.length - 1).coerceAtLeast(0))
+        val tokens = JapaneseLookupEngine.tokenize(context, bubble.mainText)
+        val hitToken = tokens.firstOrNull { safeIdx in it.start until it.end && it.isWord }
+            ?: tokens.firstOrNull { safeIdx in it.start until it.end }
+            ?: tokens.minByOrNull { tok ->
+                val mid = (tok.start + tok.end) / 2
+                kotlin.math.abs(mid - safeIdx)
+            }
+        val (start, end) = if (hitToken != null) {
+            hitToken.start to hitToken.end
+        } else {
+            safeIdx to (safeIdx + 1).coerceAtMost(bubble.mainText.length)
+        }
+        return Triple(
+            tokens,
+            start.coerceIn(0, bubble.mainText.length),
+            end.coerceIn(start.coerceIn(0, bubble.mainText.length), bubble.mainText.length),
         )
     }
 

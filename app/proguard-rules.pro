@@ -211,3 +211,6 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 
+
+# ONNX Runtime (offline Manga-OCR) calls its Java classes from JNI.
+-keep class ai.onnxruntime.** { *; }

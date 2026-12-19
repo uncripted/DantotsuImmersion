@@ -152,19 +152,25 @@ object JapaneseLookupEngine {
                 continue
             }
 
-            if (ch in standaloneParticles && i + 1 < n && (isKatakana(sentence[i + 1]) || isKanji(sentence[i + 1]))) {
-                tokens.add(SubtitleToken(ch.toString(), i, i + 1, isWord = true))
-                i++
-                continue
-            }
+            // A particle before kanji or katakana is usually its own token (は今日 -> は + 今日), but
+            // the dictionary is asked first so set phrases that start with one (に関して, と共に)
+            // stay whole. Two-character hits are not trusted there, as they are mostly accidental.
+            val particleBeforeWord = ch in standaloneParticles && i + 1 < n &&
+                (isKatakana(sentence[i + 1]) || isKanji(sentence[i + 1]))
 
             if (hasDict) {
                 val matchedLen = findLongestDictionarySpan(store, sentence, i)
-                if (matchedLen >= 2) {
+                if (matchedLen >= (if (particleBeforeWord) 3 else 2)) {
                     tokens.add(SubtitleToken(sentence.substring(i, i + matchedLen), i, i + matchedLen, isWord = true))
                     i += matchedLen
                     continue
                 }
+            }
+
+            if (particleBeforeWord) {
+                tokens.add(SubtitleToken(ch.toString(), i, i + 1, isWord = true))
+                i++
+                continue
             }
 
             val end = heuristicTokenEnd(sentence, i)
@@ -276,8 +282,12 @@ object JapaneseLookupEngine {
                 }
                 i
             }
+            // A Latin word or number. Japanese characters count as letters too, so they are
+            // excluded: an OCR ghost like 0 before かがに食い… swallowed the whole sentence.
             first.isLetterOrDigit() -> {
-                while (i < n && (sentence[i].isLetterOrDigit() || sentence[i] == '\'' || sentence[i] == '-')) i++
+                while (i < n && sentence[i] < '\u3000' &&
+                    (sentence[i].isLetterOrDigit() || sentence[i] == '\'' || sentence[i] == '-')
+                ) i++
                 i
             }
             else -> i

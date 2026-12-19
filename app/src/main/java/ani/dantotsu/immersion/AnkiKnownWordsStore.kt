@@ -116,17 +116,31 @@ class AnkiKnownWordsStore private constructor(context: Context) :
     }
 
     /**
-     * Resolves familiarity for each token by checking BOTH the exact surface form and its
-     * single-word deinflected dictionary lemmas (conjugations/derivatives count as known, while
-     * multi-word phrases/idioms are never matched by substring).
+     * Resolves familiarity for each token honoring the user's configured lemma matching mode:
+     * - 0: Deinflect + Lemma (default) — matches exact surface and deinflected dictionary forms.
+     * - 1: Exact match only — matches only exact text stored in Anki.
+     * - 2: Aggressive — also checks hiragana/katakana normalized variants.
      */
     fun resolveFamiliarityWithLemmas(words: Collection<String>): Map<String, WordFamiliarity> {
         val unique = words.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (unique.isEmpty()) return emptyMap()
+        val lemmaMode = PrefManager.getVal<Int>(PrefName.ImmersionLemmaMode)
+        if (lemmaMode == 1) {
+            return getFamiliarityBatch(unique).filterValues { it != WordFamiliarity.UNKNOWN }
+        }
         val candidatesByWord = HashMap<String, Set<String>>(unique.size)
         val allQueryKeys = LinkedHashSet<String>()
         for (w in unique) {
-            val forms = JapaneseLookupEngine.deinflectCandidates(w)
+            val forms = LinkedHashSet<String>()
+            forms.add(w)
+            forms.addAll(JapaneseLookupEngine.deinflectCandidates(w))
+            if (lemmaMode == 2) {
+                val hira = katakanaToHiragana(w)
+                if (hira != w) {
+                    forms.add(hira)
+                    forms.addAll(JapaneseLookupEngine.deinflectCandidates(hira))
+                }
+            }
             candidatesByWord[w] = forms
             allQueryKeys.addAll(forms)
         }
@@ -265,13 +279,59 @@ class AnkiKnownWordsStore private constructor(context: Context) :
     }
 
     /**
-     * Reads notes from AnkiDroid's ContentProvider (filtered by configured deck if set)
-     * and populates the local known-words database. Returns the count of synced words, or -1 if unavailable.
+     * Queries all deck names available in AnkiDroid's ContentProvider.
+     */
+    fun listAvailableDecks(context: Context): List<String> {
+        return try {
+            val decksUri = Uri.parse("content://com.ichi2.anki.flashcards/decks")
+            val out = mutableListOf<String>()
+            context.contentResolver.query(decksUri, arrayOf("deck_name"), null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(0)?.trim().orEmpty()
+                    if (name.isNotEmpty()) out.add(name)
+                }
+            }
+            out.distinct().sortedBy { it.lowercase() }
+        } catch (e: Exception) {
+            Logger.log("AnkiKnownWordsStore: failed to list AnkiDroid decks (${e.message})")
+            emptyList()
+        }
+    }
+
+    /**
+     * Reads notes from AnkiDroid's ContentProvider (filtered by selected known-words decks,
+     * completely independent of the target mining deck) and populates the local known-words database.
+     * Returns the count of synced words, or -1 if unavailable.
      */
     fun syncFromAnkiDroid(context: Context): Int {
         val resolver = context.contentResolver
-        val deckFilter = PrefManager.getVal<String>(PrefName.ImmersionAnkiDeck).trim()
-        val queryStr = if (deckFilter.isNotBlank()) "deck:\"$deckFilter\"" else ""
+        val selectedDecks = getSelectedKnownWordDecks()
+        val queryStr = when {
+            selectedDecks.isEmpty() -> ""
+            selectedDecks.size == 1 -> "deck:\"${selectedDecks.first()}\""
+            else -> selectedDecks.joinToString(" OR ", prefix = "(", postfix = ")") { "deck:\"$it\"" }
+        }
+        val lemmaMode = PrefManager.getVal<Int>(PrefName.ImmersionLemmaMode)
+        val treatNewAsLearning = PrefManager.getVal<Boolean>(PrefName.ImmersionKnownTreatNewAsLearning)
+
+        // Discover preferred expression field index per note model (Expression/Word/Vocab/Front).
+        val modelExprFieldIndex = HashMap<Long, Int>()
+        runCatching {
+            val modelsUri = Uri.parse("content://com.ichi2.anki.flashcards/models")
+            resolver.query(modelsUri, arrayOf("_id", "field_names"), null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getLong(0)
+                    val names = c.getString(1)?.split("\u001F").orEmpty()
+                    val preferredIdx = names.indexOfFirst { raw ->
+                        val lower = raw.trim().lowercase()
+                        lower == "expression" || lower == "word" || lower == "vocab" ||
+                            lower == "vocabulary" || lower == "term" || lower == "front"
+                    }.takeIf { it >= 0 } ?: 0
+                    modelExprFieldIndex[id] = preferredIdx
+                }
+            }
+        }
+
         return try {
             val notesUri = Uri.parse("content://com.ichi2.anki.flashcards/notes")
             var synced = 0
@@ -280,26 +340,50 @@ class AnkiKnownWordsStore private constructor(context: Context) :
             val stmt = db.compileStatement(
                 "INSERT OR REPLACE INTO word_states(word, familiarity, updated_at) VALUES (?, ?, ?)"
             )
-            resolver.query(notesUri, arrayOf("_id", "flds", "tags"), queryStr, null, null)?.use { c ->
+            resolver.query(notesUri, arrayOf("_id", "mid", "flds", "tags"), queryStr, null, null)?.use { c ->
                 db.beginTransaction()
                 try {
                     while (c.moveToNext()) {
-                        val flds = c.getString(1).orEmpty()
-                        val rawFirst = flds.substringBefore('\u001F')
-                        val word = cleanAnkiExpression(rawFirst)
+                        val mid = c.getLong(1)
+                        val flds = c.getString(2).orEmpty().split('\u001F')
+                        val targetIdx = modelExprFieldIndex[mid] ?: 0
+                        val rawField = flds.getOrNull(targetIdx) ?: flds.firstOrNull().orEmpty()
+                        val word = cleanAnkiExpression(rawField)
                         if (word.isBlank()) continue
-                        val tags = c.getString(2).orEmpty()
-                        val fam = if (tags.contains("learning", ignoreCase = true) || tags.contains("new", ignoreCase = true)) {
+                        val tags = c.getString(3).orEmpty()
+                        val isNewOrLearning = tags.contains("learning", ignoreCase = true) ||
+                            tags.contains("new", ignoreCase = true)
+                        val fam = if (treatNewAsLearning && isNewOrLearning) {
                             WordFamiliarity.LEARNING
                         } else {
                             WordFamiliarity.KNOWN
                         }
+
                         stmt.clearBindings()
                         stmt.bindString(1, word)
                         stmt.bindLong(2, fam.code.toLong())
                         stmt.bindLong(3, now)
                         stmt.executeInsert()
                         synced++
+
+                        // Also index single-word deinflected lemma forms so conjugated Anki cards match.
+                        if (lemmaMode != 1 && !word.contains(' ') && !word.contains('　')) {
+                            val extraForms = LinkedHashSet<String>()
+                            extraForms.addAll(JapaneseLookupEngine.deinflectCandidates(word))
+                            if (lemmaMode == 2) {
+                                val hira = katakanaToHiragana(word)
+                                if (hira != word) extraForms.add(hira)
+                            }
+                            extraForms.remove(word)
+                            for (form in extraForms) {
+                                if (form.length < 2) continue
+                                stmt.clearBindings()
+                                stmt.bindString(1, form)
+                                stmt.bindLong(2, fam.code.toLong())
+                                stmt.bindLong(3, now)
+                                stmt.executeInsert()
+                            }
+                        }
                     }
                     db.setTransactionSuccessful()
                 } finally {
@@ -312,6 +396,18 @@ class AnkiKnownWordsStore private constructor(context: Context) :
             Logger.log("AnkiKnownWordsStore: AnkiDroid sync unavailable (${e.message})")
             -1
         }
+    }
+
+    private fun katakanaToHiragana(text: String): String {
+        val sb = StringBuilder(text.length)
+        for (ch in text) {
+            if (ch in '\u30A1'..'\u30F6') {
+                sb.append((ch.code - 0x60).toChar())
+            } else {
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 
     private fun cleanAnkiExpression(raw: String): String {
@@ -339,5 +435,16 @@ class AnkiKnownWordsStore private constructor(context: Context) :
             instance ?: synchronized(this) {
                 instance ?: AnkiKnownWordsStore(context).also { instance = it }
             }
+
+        fun getSelectedKnownWordDecks(): List<String> {
+            val raw = PrefManager.getVal<String>(PrefName.ImmersionKnownWordsDecks).trim()
+            if (raw.isEmpty()) return emptyList()
+            return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        }
+
+        fun setSelectedKnownWordDecks(decks: List<String>) {
+            val cleaned = decks.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            PrefManager.setVal(PrefName.ImmersionKnownWordsDecks, cleaned.joinToString("\n"))
+        }
     }
 }

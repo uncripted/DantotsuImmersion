@@ -330,6 +330,10 @@ data class CompactPopupState(
     val bubbleTokens: List<SubtitleToken> = emptyList(),
     val furiganaReadings: List<String> = emptyList(),
     val isFuriganaLookup: Boolean = false,
+    val audioStartMs: Long = -1L,
+    val audioEndMs: Long = -1L,
+    val expandedContextLines: Int = 0,
+    val onExtractAudio: ((startMs: Long, endMs: Long) -> String?)? = null,
 )
 
 /**
@@ -431,6 +435,13 @@ fun CompactDictionaryPopup(
                             fontFamily = PoppinsFamily,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
+                        )
+                    }
+                    if (state.expandedContextLines > 0) {
+                        BadgePill(
+                            text = "+${state.expandedContextLines} ctx",
+                            bg = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
+                            fg = MaterialTheme.colorScheme.onTertiaryContainer,
                         )
                     }
                 }
@@ -595,6 +606,9 @@ fun CompactDictionaryPopup(
                                     if (miningKey != null) return@JidoujishoMatchCard
                                     miningKey = itemKey
                                     scope.launch(Dispatchers.IO) {
+                                        val audioPath = if (state.audioEndMs > state.audioStartMs && state.audioStartMs >= 0L) {
+                                            runCatching { state.onExtractAudio?.invoke(state.audioStartMs, state.audioEndMs) }.getOrNull()
+                                        } else null
                                         val translation = if (GeminiTranslator.isConfigured()) {
                                             GeminiTranslator.translateSentence(state.sentence, match.term)
                                         } else null
@@ -610,6 +624,7 @@ fun CompactDictionaryPopup(
                                                 sourceTitle = state.sourceTitle,
                                                 clipWindow = state.clipWindow,
                                                 screenshotPath = state.screenshotPath,
+                                                sentenceAudioPath = audioPath,
                                                 frequencyDisplay = match.frequency?.let { "${it.dictionaryTitle} #${it.display}" },
                                                 matchedSurface = match.matchedSurface,
                                                 dictionaryTitle = match.dictionaryTitle,

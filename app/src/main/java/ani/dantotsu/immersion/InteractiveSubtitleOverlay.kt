@@ -53,7 +53,8 @@ fun InteractiveSubtitleOverlay(
     onTapCharacter: (charIndex: Int) -> Unit,
     onLongPressCharacter: (charIndex: Int) -> Unit,
 ) {
-    if (subtitleText.isBlank() && !autoMineEnabled) return
+    val showTogglePill = (onToggleAutoMine != null && controlsVisible) || !lastAutoMinedLabel.isNullOrBlank()
+    if (subtitleText.isBlank() && !showTogglePill) return
     val context = LocalContext.current
     val store = remember(context) { AnkiKnownWordsStore.getInstance(context) }
     val dbRevision by store.revision.collectAsState()
@@ -79,21 +80,23 @@ fun InteractiveSubtitleOverlay(
             bottom = if (controlsVisible) 88.dp else 22.dp,
         ),
     ) {
-        if (autoMineEnabled && (controlsVisible || !lastAutoMinedLabel.isNullOrBlank())) {
-            val pillText = lastAutoMinedLabel ?: "● Auto-mine ON"
+        if (showTogglePill) {
+            val pillText = lastAutoMinedLabel ?: if (autoMineEnabled) "● Auto-mine ON" else "○ Auto-mine OFF"
+            val pillBg = if (autoMineEnabled) Color(0xCC1B5E20) else Color(0xB3222222)
+            val pillFg = if (autoMineEnabled) Color(0xFFE8F5E9) else Color(0xFFE0E0E0)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .padding(bottom = 6.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xCC1B5E20))
+                    .background(pillBg)
                     .let { mod -> if (onToggleAutoMine != null) mod.clickable { onToggleAutoMine() } else mod }
-                    .padding(horizontal = 10.dp, vertical = 3.dp),
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
             ) {
                 Text(
                     text = pillText,
-                    color = Color(0xFFE8F5E9),
+                    color = pillFg,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                 )

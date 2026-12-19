@@ -15,11 +15,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+data class ExpandedSentenceContext(
+    val sentence: String,
+    val startMs: Long,
+    val endMs: Long,
+    val clipWindow: String,
+    val wasExpanded: Boolean,
+    val attachedLineCount: Int,
+)
+
 /**
- * Smart context-buffered hands-free auto-miner:
- * - Maintains a sliding ring buffer of prior subtitle lines (zero re-recording/looping).
- * - Automatically expands short sentences (< 10 chars or < 3 words) with prior 1-2 sentences
- *   (and peeks the next sentence briefly if still short) so every card has rich context.
+ * Smart context-buffered hands-free auto-miner & shared low-context detector:
+ * - Maintains a sliding ring buffer of prior subtitle lines with start/end timestamps (zero re-recording/looping).
+ * - Automatically detects low-context/short sentences (for BOTH auto-mining and manual mining)
+ *   and attaches prior 1–3 cached sentences plus the entire combined sentence audio span.
  * - Filters out filler interjections ('さ', 'あー', etc.), respects conjugated lemmas in Anki,
  *   enforces configurable unknown-word grouping (1..N unknown words mined together), and
  *   filters ultra-rare words above the configured frequency threshold (e.g. > 50,000).
@@ -27,16 +36,19 @@ import java.util.Locale
 class AutoMineController(
     private val context: Context,
     private val scope: CoroutineScope,
+    private val extractAudio: ((startMs: Long, endMs: Long) -> String?)? = null,
 ) {
     private data class BufferedLine(
         val text: String,
-        val positionMs: Long,
+        val startMs: Long,
+        var endMs: Long,
     )
 
     private data class PendingShortCandidate(
         val sentence: String,
-        val priorContext: String,
-        val positionMs: Long,
+        val priorLines: List<BufferedLine>,
+        val startMs: Long,
+        val endMs: Long,
         val sourceTitle: String?,
         val screenshotPath: String?,
         val unknownTargets: List<Pair<SubtitleToken, LookupMatch>>,
@@ -52,6 +64,68 @@ class AutoMineController(
     private var lastMineTimestampMs: Long = 0L
     private var badgeClearJob: Job? = null
 
+    /**
+     * Expands a short/low-context subtitle line using cached prior lines from the ring buffer.
+     * Used by BOTH manual mining (tap subtitle -> popup/sheet) and hands-free auto-mining.
+     */
+    fun expandContextForManualMine(sentence: String, positionMs: Long): ExpandedSentenceContext {
+        val clean = sentence.trim()
+        val estStartMs = recentBuffer.lastOrNull { it.text == clean }?.startMs
+            ?: (positionMs - 1500L).coerceAtLeast(0L)
+        val estEndMs = (positionMs + 2500L).coerceAtLeast(estStartMs + 2000L)
+
+        if (!PrefManager.getVal<Boolean>(PrefName.ImmersionAutoContextExpand)) {
+            return ExpandedSentenceContext(
+                sentence = clean,
+                startMs = estStartMs,
+                endMs = estEndMs,
+                clipWindow = formatClipRange(estStartMs, estEndMs),
+                wasExpanded = false,
+                attachedLineCount = 0,
+            )
+        }
+
+        val tokens = runCatching {
+            JapaneseLookupEngine.tokenize(context, clean)
+                .count { it.isWord && isAnnotatableContentWord(it.text) }
+        }.getOrDefault(countJapaneseChars(clean) / 3)
+
+        val priorSnapshot = recentBuffer.filter { it.text != clean && it.startMs <= estStartMs }
+        if (!isTooShortForContext(clean, tokens) || priorSnapshot.isEmpty()) {
+            return ExpandedSentenceContext(
+                sentence = clean,
+                startMs = estStartMs,
+                endMs = estEndMs,
+                clipWindow = formatClipRange(estStartMs, estEndMs),
+                wasExpanded = false,
+                attachedLineCount = 0,
+            )
+        }
+
+        val attached = selectPriorLines(priorSnapshot, clean, estStartMs)
+        if (attached.isEmpty()) {
+            return ExpandedSentenceContext(
+                sentence = clean,
+                startMs = estStartMs,
+                endMs = estEndMs,
+                clipWindow = formatClipRange(estStartMs, estEndMs),
+                wasExpanded = false,
+                attachedLineCount = 0,
+            )
+        }
+
+        val combined = buildContextSentence(attached.joinToString(" ") { it.text }, clean, "")
+        val combinedStart = attached.first().startMs.coerceAtMost(estStartMs)
+        return ExpandedSentenceContext(
+            sentence = combined,
+            startMs = combinedStart,
+            endMs = estEndMs,
+            clipWindow = formatClipRange(combinedStart, estEndMs),
+            wasExpanded = true,
+            attachedLineCount = attached.size,
+        )
+    }
+
     fun onSubtitleLine(
         sentence: String,
         positionMs: Long,
@@ -59,18 +133,41 @@ class AutoMineController(
         captureFrame: (onResult: (Bitmap?) -> Unit) -> Unit,
     ) {
         val clean = sentence.trim()
-        if (clean.isEmpty() || clean == lastProcessedSentence) return
+        if (clean.isEmpty()) {
+            // Update the end timestamp of the active subtitle line when it disappears.
+            recentBuffer.lastOrNull()?.let { last ->
+                if (positionMs > last.startMs) {
+                    last.endMs = maxOf(last.endMs, positionMs)
+                }
+            }
+            return
+        }
+        if (clean == lastProcessedSentence) return
+
+        // Close out the previous line's endMs using the new line's start timestamp.
+        recentBuffer.lastOrNull()?.let { prev ->
+            if (positionMs > prev.startMs && positionMs - prev.startMs < 15_000L) {
+                prev.endMs = positionMs
+            }
+        }
         lastProcessedSentence = clean
 
         // If a prior short sentence was waiting to peek the next line for extra context, flush it now!
         pendingShort?.let { pending ->
             pendingShort = null
             pending.job.cancel()
-            val combined = buildContextSentence(pending.priorContext, pending.sentence, clean)
+            val combined = buildContextSentence(
+                pending.priorLines.joinToString(" ") { it.text },
+                pending.sentence,
+                clean,
+            )
+            val audioStart = pending.priorLines.firstOrNull()?.startMs ?: pending.startMs
+            val audioEnd = (positionMs + 2600L).coerceAtLeast(pending.endMs)
             scope.launch(Dispatchers.IO) {
                 finalizeMineBatch(
                     contextSentence = combined,
-                    positionMs = pending.positionMs,
+                    audioStartMs = audioStart,
+                    audioEndMs = audioEnd,
                     sourceTitle = pending.sourceTitle,
                     screenshotPath = pending.screenshotPath,
                     targets = pending.unknownTargets,
@@ -79,8 +176,9 @@ class AutoMineController(
         }
 
         // Snapshot prior lines BEFORE pushing current line into the buffer.
-        val priorSnapshot = recentBuffer.toList()
-        recentBuffer.addLast(BufferedLine(clean, positionMs))
+        val priorSnapshot = recentBuffer.map { it.copy() }
+        val estEndMs = (positionMs + 2600L).coerceAtLeast(positionMs + 1200L)
+        recentBuffer.addLast(BufferedLine(clean, positionMs.coerceAtLeast(0L), estEndMs))
         while (recentBuffer.size > MAX_BUFFER_LINES) {
             recentBuffer.removeFirst()
         }
@@ -147,10 +245,13 @@ class AutoMineController(
                             }
                         } else null
 
-                        val isShort = isTooShortForContext(clean, contentTokens.size)
-                        val priorContext = if (isShort) selectPriorContext(priorSnapshot, positionMs) else ""
+                        val expandEnabled = PrefManager.getVal<Boolean>(PrefName.ImmersionAutoContextExpand)
+                        val isShort = expandEnabled && isTooShortForContext(clean, contentTokens.size)
+                        val attachedPrior = if (isShort) selectPriorLines(priorSnapshot, clean, positionMs) else emptyList()
+                        val lineStartMs = (positionMs - 300L).coerceAtLeast(0L)
+                        val lineEndMs = estEndMs
 
-                        if (isShort && priorContext.isBlank()) {
+                        if (isShort && attachedPrior.isEmpty()) {
                             // No recent prior line available — wait briefly to include the next line from the buffer.
                             val timeoutJob = scope.launch(Dispatchers.IO) {
                                 delay(NEXT_LINE_PEEK_MS)
@@ -159,7 +260,8 @@ class AutoMineController(
                                     pendingShort = null
                                     finalizeMineBatch(
                                         contextSentence = clean,
-                                        positionMs = positionMs,
+                                        audioStartMs = lineStartMs,
+                                        audioEndMs = lineEndMs,
                                         sourceTitle = sourceTitle,
                                         screenshotPath = shotPath,
                                         targets = qualifying,
@@ -168,18 +270,24 @@ class AutoMineController(
                             }
                             pendingShort = PendingShortCandidate(
                                 sentence = clean,
-                                priorContext = priorContext,
-                                positionMs = positionMs,
+                                priorLines = attachedPrior,
+                                startMs = lineStartMs,
+                                endMs = lineEndMs,
                                 sourceTitle = sourceTitle,
                                 screenshotPath = shotPath,
                                 unknownTargets = qualifying,
                                 job = timeoutJob,
                             )
                         } else {
-                            val richSentence = buildContextSentence(priorContext, clean, "")
+                            val priorText = attachedPrior.joinToString(" ") { it.text }
+                            val richSentence = buildContextSentence(priorText, clean, "")
+                            val combinedStart = attachedPrior.firstOrNull()?.startMs?.let {
+                                (it - 300L).coerceAtLeast(0L)
+                            } ?: lineStartMs
                             finalizeMineBatch(
                                 contextSentence = richSentence,
-                                positionMs = positionMs,
+                                audioStartMs = combinedStart,
+                                audioEndMs = lineEndMs,
                                 sourceTitle = sourceTitle,
                                 screenshotPath = shotPath,
                                 targets = qualifying,
@@ -195,14 +303,18 @@ class AutoMineController(
 
     private fun finalizeMineBatch(
         contextSentence: String,
-        positionMs: Long,
+        audioStartMs: Long,
+        audioEndMs: Long,
         sourceTitle: String?,
         screenshotPath: String?,
         targets: List<Pair<SubtitleToken, LookupMatch>>,
     ) {
         if (targets.isEmpty()) return
         val store = AnkiKnownWordsStore.getInstance(context)
-        val clipWindow = formatClipWindow(positionMs)
+        val clipWindow = formatClipRange(audioStartMs, audioEndMs)
+        val audioPath = runCatching {
+            extractAudio?.invoke(audioStartMs, audioEndMs)
+        }.getOrNull()
         val focusSummary = targets.joinToString(", ") { it.second.term }
         val translation = if (GeminiTranslator.isConfigured()) {
             GeminiTranslator.translateSentence(contextSentence, focusSummary)
@@ -220,6 +332,7 @@ class AutoMineController(
                 sourceTitle = sourceTitle,
                 clipWindow = clipWindow,
                 screenshotPath = screenshotPath,
+                sentenceAudioPath = audioPath,
                 frequencyDisplay = match.frequency?.let { "${it.dictionaryTitle} #${it.display}" },
                 matchedSurface = match.matchedSurface.ifBlank { tok.text },
                 dictionaryTitle = match.dictionaryTitle,
@@ -237,26 +350,48 @@ class AutoMineController(
         }
     }
 
-    private fun isTooShortForContext(sentence: String, contentWordCount: Int): Boolean {
-        val jpChars = sentence.count {
-            it in '\u3040'..'\u309F' || it in '\u30A0'..'\u30FF' || it in '\u4E00'..'\u9FFF'
-        }
-        return jpChars < 10 || contentWordCount < 3
+    private fun countJapaneseChars(sentence: String): Int = sentence.count {
+        it in '\u3040'..'\u309F' || it in '\u30A0'..'\u30FF' || it in '\u4E00'..'\u9FFF'
     }
 
-    private fun selectPriorContext(priorLines: List<BufferedLine>, currentPosMs: Long): String {
-        if (priorLines.isEmpty()) return ""
-        // Pull up to 2 recent lines within the last 12 seconds so context stays strictly relevant.
-        val recent = priorLines
-            .filter { currentPosMs <= 0L || (currentPosMs - it.positionMs) in 0L..12_000L }
-            .takeLast(2)
-        if (recent.isEmpty()) return ""
-        val last = recent.last().text
-        return if (last.length < 14 && recent.size >= 2) {
-            "${recent[recent.size - 2].text} $last"
-        } else {
-            last
+    private fun isTooShortForContext(sentence: String, contentWordCount: Int): Boolean {
+        val trimmed = sentence.trim()
+        val jpChars = countJapaneseChars(trimmed)
+        if (jpChars < 12 || contentWordCount < 3) return true
+        // Trailing ellipses or dangling connectors indicate the line is a continuation/fragment.
+        val tailChars = setOf('…', '・', '、', ',', 'て', 'で', 'が', 'を', 'は', 'に', 'の')
+        if (trimmed.lastOrNull() in tailChars) return true
+        return trimmed.endsWith("けど") || trimmed.endsWith("から") || trimmed.endsWith("のに")
+    }
+
+    private fun selectPriorLines(
+        priorLines: List<BufferedLine>,
+        currentSentence: String,
+        currentPosMs: Long,
+    ): List<BufferedLine> {
+        if (priorLines.isEmpty()) return emptyList()
+        val candidates = priorLines
+            .filter { currentPosMs <= 0L || (currentPosMs - it.startMs) in 0L..MAX_CONTEXT_LOOKBACK_MS }
+            .takeLast(3)
+        if (candidates.isEmpty()) return emptyList()
+
+        val selected = mutableListOf<BufferedLine>()
+        var combinedChars = countJapaneseChars(currentSentence)
+        var nextLineStart = currentPosMs
+        for (i in candidates.lastIndex downTo 0) {
+            val line = candidates[i]
+            // Stop walking back across a long silence/scene change.
+            if (nextLineStart > 0L && (nextLineStart - line.endMs) > MAX_LINE_GAP_MS) {
+                break
+            }
+            selected.add(0, line)
+            combinedChars += countJapaneseChars(line.text)
+            nextLineStart = line.startMs
+            if (combinedChars >= 18 && selected.size >= 1) {
+                break
+            }
         }
+        return selected
     }
 
     private fun buildContextSentence(prior: String, current: String, next: String): String =
@@ -273,14 +408,21 @@ class AutoMineController(
 
     companion object {
         private const val COOLDOWN_MS = 2500L
-        private const val MAX_BUFFER_LINES = 4
+        private const val MAX_BUFFER_LINES = 8
         private const val NEXT_LINE_PEEK_MS = 2400L
+        private const val MAX_CONTEXT_LOOKBACK_MS = 22_000L
+        private const val MAX_LINE_GAP_MS = 8_000L
 
         fun formatClipWindow(positionMs: Long): String {
             if (positionMs <= 0L) return ""
             val start = (positionMs - 1500L).coerceAtLeast(0L)
             val end = positionMs + 3000L
-            return "${formatMs(start)}–${formatMs(end)}"
+            return formatClipRange(start, end)
+        }
+
+        fun formatClipRange(startMs: Long, endMs: Long): String {
+            if (endMs <= 0L) return ""
+            return "${formatMs(startMs.coerceAtLeast(0L))}–${formatMs(endMs.coerceAtLeast(startMs))}"
         }
 
         private fun formatMs(ms: Long): String {

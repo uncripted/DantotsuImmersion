@@ -446,6 +446,7 @@ class PlayerSubtitleManager(
         pendingSubtitleLabel = null
         pendingSubtitleUrl = null
         initialSubtitleLabel = null
+        pendingRestoredSub = null
     }
 
     /**
@@ -731,8 +732,11 @@ class PlayerSubtitleManager(
         activeSubtitleId = id
 
         val label = "Online: $displayName"
+        clearPendingSelection()
+        autoSelectSuppressed = false
         pendingTrackId = file.name
         pendingSubtitleLabel = label
+        pendingSubtitleUrl = file.absolutePath
 
         (activity as? MpvPlayerActivity)?.let { mpvActivity ->
             val epNum = runCatching { mpvActivity.episode.number }.getOrNull()
@@ -843,6 +847,8 @@ class PlayerSubtitleManager(
 
             pendingTrackId = stableId
             pendingSubtitleLabel = label
+            pendingSubtitleUrl = cacheFile.absolutePath
+            autoSelectSuppressed = false
 
             mpv.addAndSelectExternalSubtitle(
                 url = cacheFile.absolutePath,
@@ -858,9 +864,12 @@ class PlayerSubtitleManager(
 
     fun selectSubtitleTrack(trackId: Int) {
         val mpv = getMpv() ?: return
-        mpv.selectSubtitleTrack(trackId)
         val isDisabled = trackId == -1
         autoSelectSuppressed = isDisabled
+        if (!isDisabled) {
+            clearPendingSelection()
+        }
+        mpv.selectSubtitleTrack(trackId)
         mpv.setSubVisibility(!isDisabled)
         if (!isDisabled) {
             setupSubFormatting()

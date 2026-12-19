@@ -30,6 +30,7 @@ webgpuviewer = "60"
 image-decoder = "18"
 mlkit-text-japanese = "16.0.2"
 mlkit-text = "16.0.1"
+onnxruntime = "1.32.0"
 readium = "3.4.0"
 desugar-jdk-libs = "2.1.5"
 
@@ -174,6 +175,7 @@ webgpuviewer = { module = "ca.mpreg:webgpuviewer", version.ref = "webgpuviewer" 
 image-decoder = { module = "ca.mpreg:imagedecoder", version.ref = "image-decoder" }
 mlkit-text-japanese = { module = "com.google.android.gms:play-services-mlkit-text-recognition-japanese", version.ref = "mlkit-text-japanese" }
 mlkit-text = { module = "com.google.mlkit:text-recognition", version.ref = "mlkit-text" }
+onnxruntime-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxruntime" }
 play-services-base = "com.google.android.gms:play-services-base:18.11.1"
 
 [plugins]

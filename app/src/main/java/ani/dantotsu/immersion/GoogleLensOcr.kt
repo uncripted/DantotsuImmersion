@@ -11,6 +11,9 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.ByteArrayOutputStream
 import java.security.SecureRandom
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -44,8 +47,11 @@ object GoogleLensOcr {
     /** One word Lens found, with its box in [recognize]'s bitmap pixels. */
     data class LensWord(val text: String, val rect: Rect)
 
-    /** One line (a column, for vertical text) Lens found, with its box in bitmap pixels. */
-    data class LensLine(val words: List<LensWord>, val rect: Rect) {
+    /**
+     * One line (a column, for vertical text) Lens found, with its box in bitmap pixels.
+     * [paragraph] numbers Lens's own text blocks, which on a manga page are usually one bubble.
+     */
+    data class LensLine(val words: List<LensWord>, val rect: Rect, val paragraph: Int = 0) {
         val text: String get() = words.joinToString("") { it.text }
     }
 
@@ -123,7 +129,8 @@ object GoogleLensOcr {
             .message(6, Proto())
         val locale = Proto()
             .string(1, "ja")
-            .string(2, "Asia/Tokyo")
+            .string(2, "JP")
+            .string(3, "Asia/Tokyo")
         val filters = Proto().message(1, Proto().varint(1, AUTO_FILTER.toLong()))
         val clientContext = Proto()
             .varint(1, PLATFORM_WEB.toLong())
@@ -146,14 +153,14 @@ object GoogleLensOcr {
     //   LensOverlayObjectsResponse { text = 3 } -> Text { text_layout = 1 }
     //     TextLayout { paragraphs = 1 } -> Paragraph { lines = 2, geometry = 3 }
     //       Line { words = 1, geometry = 2 } -> Word { plain_text = 2, geometry = 4 }
-    //         Geometry { bounding_box = 1 } -> CenterRotatedBox { center_x = 1, center_y = 2, width = 3, height = 4 }
+    //         Geometry { bounding_box = 1 } -> CenterRotatedBox { center_x = 1, center_y = 2, width = 3, height = 4, rotation_z = 5 }
     // Boxes are normalised to 0..1 of the uploaded image, so they are scaled to [width] x [height].
     private fun parseLines(response: ByteArray, width: Int, height: Int): List<LensLine>? {
         val objects = ProtoReader.firstMessage(response, 2) ?: return null
         val text = ProtoReader.firstMessage(objects, 3) ?: return null
         val layout = ProtoReader.firstMessage(text, 1) ?: return null
         val lines = mutableListOf<LensLine>()
-        for (para in ProtoReader.messages(layout, 1)) {
+        for ((paragraphIndex, para) in ProtoReader.messages(layout, 1).withIndex()) {
             for (line in ProtoReader.messages(para, 2)) {
                 val words = ProtoReader.messages(line, 1).mapNotNull { word ->
                     val t = ProtoReader.firstString(word, 2)?.filterNot { it.isWhitespace() }
@@ -164,7 +171,7 @@ object GoogleLensOcr {
                 if (words.isEmpty()) continue
                 val lineRect = boxOf(ProtoReader.firstMessage(line, 2), width, height)
                     ?: Rect(words.first().rect).apply { words.forEach { union(it.rect) } }
-                lines.add(LensLine(words, lineRect))
+                lines.add(LensLine(words, lineRect, paragraphIndex))
             }
         }
         return lines
@@ -180,10 +187,25 @@ object GoogleLensOcr {
         val normalised = cx <= 1.5f && cy <= 1.5f && w <= 1.5f && h <= 1.5f
         val sx = if (normalised) width.toFloat() else 1f
         val sy = if (normalised) height.toFloat() else 1f
-        val left = ((cx - w / 2f) * sx).toInt()
-        val top = ((cy - h / 2f) * sy).toInt()
-        val right = ((cx + w / 2f) * sx).toInt()
-        val bottom = ((cy + h / 2f) * sy).toInt()
+        val cxPx = cx * sx
+        val cyPx = cy * sy
+        var wPx = w * sx
+        var hPx = h * sy
+        // A rotated box (vertical columns can come back turned by about 90 degrees) is replaced by
+        // its axis-aligned bounds, so a column is tall and narrow instead of wide and flat.
+        val rotation = ProtoReader.float(box, 5) ?: 0f
+        if (rotation.isFinite() && abs(rotation) > 0.01f) {
+            val c = abs(cos(rotation))
+            val s = abs(sin(rotation))
+            val rw = wPx * c + hPx * s
+            val rh = wPx * s + hPx * c
+            wPx = rw
+            hPx = rh
+        }
+        val left = (cxPx - wPx / 2f).toInt()
+        val top = (cyPx - hPx / 2f).toInt()
+        val right = (cxPx + wPx / 2f).toInt()
+        val bottom = (cyPx + hPx / 2f).toInt()
         if (right <= left || bottom <= top) return null
         return Rect(left, top, right, bottom)
     }
@@ -233,6 +255,7 @@ object GoogleLensOcr {
                 var tag = 0L
                 var shift = 0
                 while (true) {
+                    if (pos >= buf.size || shift > 63) return
                     val b = buf[pos++].toInt() and 0xFF
                     tag = tag or ((b and 0x7F).toLong() shl shift)
                     if (b and 0x80 == 0) break
@@ -240,8 +263,14 @@ object GoogleLensOcr {
                 }
                 val field = (tag ushr 3).toInt()
                 when ((tag and 7).toInt()) {
-                    0 -> while (buf[pos++].toInt() and 0x80 != 0) { }
-                    1 -> pos += 8
+                    0 -> while (true) {
+                        if (pos >= buf.size) return
+                        if (buf[pos++].toInt() and 0x80 == 0) break
+                    }
+                    1 -> {
+                        if (pos + 8 > buf.size) return
+                        pos += 8
+                    }
                     5 -> {
                         if (pos + 4 > buf.size) return
                         onFixed32(field, pos)
@@ -251,6 +280,7 @@ object GoogleLensOcr {
                         var len = 0L
                         var s = 0
                         while (true) {
+                            if (pos >= buf.size || s > 63) return
                             val b = buf[pos++].toInt() and 0xFF
                             len = len or ((b and 0x7F).toLong() shl s)
                             if (b and 0x80 == 0) break

@@ -2101,15 +2101,30 @@ class MpvPlayerActivity : AppCompatActivity() {
 
     private lateinit var autoMineController: AutoMineController
     private val autoMineEnabledState = mutableStateOf(false)
+    private val annotationsEnabledState = mutableStateOf(false)
     private val compactPopupState = mutableStateOf<CompactPopupState?>(null)
+
+    private fun extractSentenceAudioClip(startMs: Long, endMs: Long): String? {
+        if (!playerManager.isInitialized) return null
+        val url = playerManager.mpvView.getCurrentMediaPath() ?: return null
+        val headers = playerManager.mpvView.getCurrentMediaHeaders()
+        return AnkiDroidExporter.extractSentenceAudio(
+            context = this,
+            mediaUrl = url,
+            headers = headers,
+            startMs = startMs,
+            endMs = endMs,
+        )
+    }
 
     private fun setupImmersionLookupControl() {
         exoSubtitle.setOnLongClickListener {
             openSubtitleLookup()
             true
         }
-        autoMineController = AutoMineController(this, lifecycleScope)
+        autoMineController = AutoMineController(this, lifecycleScope, extractAudio = ::extractSentenceAudioClip)
         autoMineEnabledState.value = PrefManager.getVal(PrefName.ImmersionAutoMineEnabled)
+        annotationsEnabledState.value = PrefManager.getVal(PrefName.ImmersionAnnotationsEnabled)
         if (!PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLookupEnabled)) return
 
         val subtitleOverlay = ComposeView(this).apply {
@@ -2119,7 +2134,7 @@ class MpvPlayerActivity : AppCompatActivity() {
                     val liveSub by playerManager.mpvView.currentSubtitleText.collectAsState()
                     val controlsShown by playerView.controllerVisibleFlow.collectAsState()
                     val lastAutoMined by autoMineController.lastAutoMinedLabel.collectAsState()
-                    val annotationsOn = PrefManager.getVal<Boolean>(PrefName.ImmersionAnnotationsEnabled)
+                    val annotationsOn by annotationsEnabledState
                     val autoMineOn by autoMineEnabledState
 
                     InteractiveSubtitleOverlay(
@@ -2129,9 +2144,13 @@ class MpvPlayerActivity : AppCompatActivity() {
                         autoMineEnabled = annotationsOn && autoMineOn,
                         lastAutoMinedLabel = lastAutoMined,
                         onToggleAutoMine = {
-                            val next = !autoMineEnabledState.value
+                            val next = !(annotationsEnabledState.value && autoMineEnabledState.value)
                             autoMineEnabledState.value = next
                             PrefManager.setVal(PrefName.ImmersionAutoMineEnabled, next)
+                            if (next && !annotationsEnabledState.value) {
+                                annotationsEnabledState.value = true
+                                PrefManager.setVal(PrefName.ImmersionAnnotationsEnabled, true)
+                            }
                             snackString(
                                 getString(if (next) R.string.immersion_auto_mine_on else R.string.immersion_auto_mine_off),
                                 this@MpvPlayerActivity,
@@ -2203,6 +2222,8 @@ class MpvPlayerActivity : AppCompatActivity() {
                                         resumeOnDismiss = activePopup.resumeOnDismiss,
                                         clipWindow = activePopup.clipWindow,
                                         screenshotPath = activePopup.screenshotPath,
+                                        audioStartMs = activePopup.audioStartMs,
+                                        audioEndMs = activePopup.audioEndMs,
                                     )
                                 },
                                 onNotify = { msg -> snackString(msg, this@MpvPlayerActivity) },
@@ -2234,8 +2255,10 @@ class MpvPlayerActivity : AppCompatActivity() {
         )
         lifecycleScope.launch {
             playerManager.mpvView.currentSubtitleText.collect { text ->
-                if (text.isNotBlank() && PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLookupEnabled)) {
-                    playerManager.mpvView.setNativeSubTransparentForOverlay(true)
+                if (PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLookupEnabled)) {
+                    if (text.isNotBlank()) {
+                        playerManager.mpvView.setNativeSubTransparentForOverlay(true)
+                    }
                     autoMineController.onSubtitleLine(
                         sentence = text,
                         positionMs = playerManager.mpvView.currentPosition.value,
@@ -2259,8 +2282,17 @@ class MpvPlayerActivity : AppCompatActivity() {
             return
         }
         val mpvView = playerManager.mpvView
+        val fallbackWithMpv: () -> Unit = {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val tmp = java.io.File(cacheDir, "mpv_shot_${java.lang.System.currentTimeMillis()}.jpg")
+                val ok = mpvView.captureScreenshotToFile(tmp.absolutePath)
+                val bmp = if (ok) runCatching { android.graphics.BitmapFactory.decodeFile(tmp.absolutePath) }.getOrNull() else null
+                runCatching { tmp.delete() }
+                withContext(Dispatchers.Main) { onResult(bmp) }
+            }
+        }
         if (mpvView.width <= 0 || mpvView.height <= 0 || !mpvView.holder.surface.isValid) {
-            onResult(null)
+            fallbackWithMpv()
             return
         }
         val frame = Bitmap.createBitmap(mpvView.width, mpvView.height, Bitmap.Config.ARGB_8888)
@@ -2270,12 +2302,12 @@ class MpvPlayerActivity : AppCompatActivity() {
                     onResult(frame)
                 } else {
                     frame.recycle()
-                    onResult(null)
+                    fallbackWithMpv()
                 }
             }, Handler(Looper.getMainLooper()))
         } catch (_: Exception) {
             frame.recycle()
-            onResult(null)
+            fallbackWithMpv()
         }
     }
 
@@ -2287,7 +2319,6 @@ class MpvPlayerActivity : AppCompatActivity() {
 
         val snap = !exactChar && PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleSnapToToken)
         val posMs = if (playerManager.isInitialized) playerManager.mpvView.currentPosition.value else 0L
-        val clipWindow = AutoMineController.formatClipWindow(posMs)
 
         captureCurrentVideoFrame { frame ->
             lifecycleScope.launch(Dispatchers.IO) {
@@ -2298,23 +2329,42 @@ class MpvPlayerActivity : AppCompatActivity() {
                         frame.recycle()
                     }
                 } else null
-                val (start, end) = JapaneseLookupEngine.resolveLookupSpan(this@MpvPlayerActivity, sentence, tappedIndex, snap)
-                val tokens = JapaneseLookupEngine.tokenize(this@MpvPlayerActivity, sentence)
+                val expanded = autoMineController.expandContextForManualMine(sentence, posMs)
+                val sentenceOffsetShift = if (expanded.wasExpanded && expanded.sentence.endsWith(sentence)) {
+                    expanded.sentence.length - sentence.length
+                } else 0
+                val (rawStart, rawEnd) = JapaneseLookupEngine.resolveLookupSpan(this@MpvPlayerActivity, sentence, tappedIndex, snap)
+                val start = rawStart + sentenceOffsetShift
+                val end = rawEnd + sentenceOffsetShift
+                val tokens = JapaneseLookupEngine.tokenize(this@MpvPlayerActivity, expanded.sentence)
                 val useCompact = PrefManager.getVal<Int>(PrefName.ImmersionPopupStyle) == 0
                 withContext(Dispatchers.Main) {
                     if (useCompact) {
                         compactPopupState.value = CompactPopupState(
-                            sentence = sentence,
+                            sentence = expanded.sentence,
                             startOffset = start,
                             endOffset = if (snap) end else -1,
                             sourceTitle = buildCurrentMediaSourceLabel(),
-                            clipWindow = clipWindow,
+                            clipWindow = expanded.clipWindow,
                             screenshotPath = shotPath,
                             resumeOnDismiss = wasPlaying,
                             bubbleTokens = tokens,
+                            audioStartMs = expanded.startMs,
+                            audioEndMs = expanded.endMs,
+                            expandedContextLines = expanded.attachedLineCount,
+                            onExtractAudio = ::extractSentenceAudioClip,
                         )
                     } else {
-                        showDictionaryLookup(sentence, start, if (snap) end else -1, wasPlaying, clipWindow, shotPath)
+                        showDictionaryLookup(
+                            text = expanded.sentence,
+                            startOffset = start,
+                            endOffset = if (snap) end else -1,
+                            resumeOnDismiss = wasPlaying,
+                            clipWindow = expanded.clipWindow,
+                            screenshotPath = shotPath,
+                            audioStartMs = expanded.startMs,
+                            audioEndMs = expanded.endMs,
+                        )
                     }
                 }
             }
@@ -2348,7 +2398,17 @@ class MpvPlayerActivity : AppCompatActivity() {
                         }
                         withContext(Dispatchers.Main) {
                             if (ocrText.isNotBlank()) {
-                                showDictionaryLookup(ocrText, 0, -1, wasPlaying, clipWindow, shotPath)
+                                val expanded = autoMineController.expandContextForManualMine(ocrText, posMs)
+                                showDictionaryLookup(
+                                    text = expanded.sentence,
+                                    startOffset = 0,
+                                    endOffset = -1,
+                                    resumeOnDismiss = wasPlaying,
+                                    clipWindow = expanded.clipWindow,
+                                    screenshotPath = shotPath,
+                                    audioStartMs = expanded.startMs,
+                                    audioEndMs = expanded.endMs,
+                                )
                             } else {
                                 if (wasPlaying) playerManager.play()
                                 snackString(getString(R.string.immersion_lookup_no_subtitle), this@MpvPlayerActivity)
@@ -2374,6 +2434,8 @@ class MpvPlayerActivity : AppCompatActivity() {
         resumeOnDismiss: Boolean,
         clipWindow: String? = null,
         screenshotPath: String? = null,
+        audioStartMs: Long = -1L,
+        audioEndMs: Long = -1L,
     ) {
         DictionaryLookupSheet.newInstance(
             sentence = text,
@@ -2382,7 +2444,10 @@ class MpvPlayerActivity : AppCompatActivity() {
             sourceTitle = buildCurrentMediaSourceLabel(),
             clipWindow = clipWindow,
             screenshotPath = screenshotPath,
+            audioStartMs = audioStartMs,
+            audioEndMs = audioEndMs,
         ).apply {
+            onExtractAudio = ::extractSentenceAudioClip
             onDismissCallback = { if (resumeOnDismiss) playerManager.play() }
         }.show(supportFragmentManager, "DictionaryLookupSheet")
     }

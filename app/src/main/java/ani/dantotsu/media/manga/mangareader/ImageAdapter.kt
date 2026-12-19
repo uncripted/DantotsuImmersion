@@ -122,6 +122,7 @@ open class ImageAdapter(
         val progress = parent.findViewById<View>(R.id.imgProgProgress) ?: return false
 
         parent.setTag(R.id.imgProgImageNoGestures, null)
+        imageView.setTag(R.id.imgOcrSourceBitmap, null)
         imageView.recycle()
         imageView.visibility = View.GONE
         progress.visibility = View.VISIBLE
@@ -140,6 +141,9 @@ open class ImageAdapter(
         }
 
         parent.setTag(R.id.imgProgImageNoGestures, bitmap)
+        // Keep the pre-downscale bitmap for OCR so small kanji and furigana remain sharp even
+        // when balanced/Lanczos image quality scales the displayed image down to screen size.
+        val ocrSourceBitmap = bitmap
 
         val (sWidth, sHeight) = calculateDimensions(parent, bitmap)
         val quality = settings.imageQuality.orDefault(CurrentReaderSettings.ImageQuality.FAST)
@@ -152,8 +156,8 @@ open class ImageAdapter(
         imageView.visibility = View.VISIBLE
         imageView.setImage(ImageSource.cachedBitmap(bitmap))
 
-        // Tag the view with its page key and trigger layout-aware background OCR using the
-        // exact rendered bitmap (zero duplicate downloads, works on Page 1 & all visible pages).
+        // Tag the view with its page key + full-res OCR source bitmap and trigger layout-aware
+        // background OCR (zero duplicate downloads, works on Page 1 & all visible pages).
         val pageKey = when (val item = items.getOrNull(position)) {
             is ReaderItem.Page -> item.image.url.url
             is ReaderItem.DualPage -> "${item.first.url.url}|${item.second?.url?.url.orEmpty()}"
@@ -161,8 +165,9 @@ open class ImageAdapter(
         }
         imageView.setTag(R.id.imgProgCover, pageKey)
         imageView.setTag(R.id.imgProgImageNoGestures, bitmap)
+        imageView.setTag(R.id.imgOcrSourceBitmap, ocrSourceBitmap)
         if (!pageKey.isNullOrBlank()) {
-            activity.onMangaPageBitmapLoaded(pageKey, bitmap)
+            activity.onMangaPageBitmapLoaded(pageKey, ocrSourceBitmap)
         }
 
         val parentArea = sWidth * sHeight * 1f
@@ -271,15 +276,15 @@ open class ImageAdapter(
     }
 
     override fun isZoomed(): Boolean {
-        val imageView =
-            activity.findViewById<SubsamplingScaleImageView>(R.id.imgProgImageNoGestures)
-        return imageView.scale > imageView.minScale
+        val imageView = activity.findCurrentPageImageView() ?: return false
+        return imageView.isReady && imageView.scale > imageView.minScale + 0.01f
     }
 
     override fun setZoom(zoom: Float) {
-        val imageView =
-            activity.findViewById<SubsamplingScaleImageView>(R.id.imgProgImageNoGestures)
-        imageView.setScaleAndCenter(zoom, imageView.center)
+        val imageView = activity.findCurrentPageImageView() ?: return
+        if (imageView.isReady) {
+            imageView.setScaleAndCenter(zoom, imageView.center)
+        }
     }
     private fun calculateDimensions(parent: View, bitmap: Bitmap): Pair<Int, Int> {
         var sWidth = getSystem().displayMetrics.widthPixels
