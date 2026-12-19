@@ -91,6 +91,9 @@ object JapaneseLookupEngine {
         'た' to 'つ', 'な' to 'ぬ', 'ば' to 'ぶ', 'ま' to 'む', 'ら' to 'る',
     )
 
+    /** Case particles: a kana run starting with one is rarely a word written in kana (なる, やる are). */
+    private val caseParticles = setOf('は', 'が', 'を', 'に', 'で', 'へ', 'と', 'の', 'も')
+
     private val standaloneParticles = setOf(
         'は', 'が', 'を', 'に', 'で', 'へ', 'と', 'の', 'も', 'や', 'か', 'ね', 'よ', 'わ', 'さ', 'な', 'ぞ', 'ぜ'
     )
@@ -198,7 +201,13 @@ object JapaneseLookupEngine {
                 ?: tokens.lastOrNull { it.isWord && it.end <= safeIdx }
             if (nearest != null) return nearest.start to nearest.end
         }
-        return token.start to token.end
+        if (safeIdx == token.start) return token.start to token.end
+        // A tap inside a token scans from the tapped character, as Yomitan does, so the later
+        // characters of a long token (父さま -> さま) can still be looked up on their own.
+        val store = YomitanDictionaryStore.getInstance(context)
+        val dictLen = if (store.hasEnabledDictionaries()) findLongestDictionarySpan(store, sentence, safeIdx) else 0
+        val end = if (dictLen >= 2) safeIdx + dictLen else heuristicTokenEnd(sentence, safeIdx)
+        return safeIdx to end.coerceIn(safeIdx + 1, sentence.length)
     }
 
     fun lookupTokenOrOffset(
@@ -242,15 +251,22 @@ object JapaneseLookupEngine {
             allForms.addAll(forms)
         }
         if (allForms.isEmpty()) return 0
-        val hits = store.lookupExact(allForms, limit = 20)
+        val hits = store.lookupExact(allForms, limit = 200)
         if (hits.isEmpty()) return 0
-        val hitSet = HashSet<String>(hits.size * 2)
+        val termSet = HashSet<String>(hits.size)
+        val readingSet = HashSet<String>(hits.size)
         for (h in hits) {
-            hitSet.add(h.term)
-            if (h.reading.isNotBlank()) hitSet.add(h.reading)
+            termSet.add(h.term)
+            if (h.reading.isNotBlank()) readingSet.add(h.reading)
         }
         for ((len, forms) in candidates) {
-            if (forms.any { it in hitSet }) return len
+            if (forms.any { it in termSet }) return len
+            // Matching a word only by its reading is what glued kana across word boundaries into
+            // tokens that are not words (a particle plus the next word read as some kanji word).
+            // Accept it only for kana that neither holds kanji nor starts with a particle.
+            val sub = sentence.substring(start, start + len)
+            val readingOk = sub.none { isKanji(it) } && sub.first() !in caseParticles
+            if (readingOk && forms.any { it in readingSet }) return len
         }
         return 0
     }
