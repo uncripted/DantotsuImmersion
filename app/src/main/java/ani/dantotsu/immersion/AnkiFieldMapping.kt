@@ -155,6 +155,21 @@ object AnkiFieldMapping {
             .ifEmpty { standardPreset() }
     }
 
+    /**
+     * The saved mapping, or, while the user has not saved one, the Kiku/Lapis preset for a note type
+     * that has those fields: the standard preset only fills a few of them.
+     */
+    fun rulesForModel(realFieldNames: List<String>): List<AnkiFieldRule> {
+        val custom = PrefManager.getVal<String>(PrefName.ImmersionAnkiFieldMapping).isNotBlank()
+        val rules = loadRules()
+        if (custom) return rules
+        val fields = realFieldNames.map { it.trim().lowercase() }.toSet()
+        val kiku = kikuPreset()
+        val kikuHits = kiku.count { it.fieldName.lowercase() in fields }
+        val standardHits = rules.count { it.fieldName.lowercase() in fields }
+        return if (kikuHits > standardHits) kiku else rules
+    }
+
     fun saveRules(rules: List<AnkiFieldRule>) {
         val cleaned = rules.filter { it.fieldName.isNotBlank() }
         PrefManager.setVal(PrefName.ImmersionAnkiFieldMapping, Mapper.json.encodeToString(cleaned))

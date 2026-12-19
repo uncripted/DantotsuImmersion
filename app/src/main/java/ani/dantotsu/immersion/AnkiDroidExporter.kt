@@ -278,16 +278,33 @@ object AnkiDroidExporter {
                 put("tags", "dantotsu-immersion")
             }
             val inserted = resolver.insert(NOTES_URI, cv) ?: return false
-            val noteId = inserted.lastPathSegment?.toLongOrNull()
-            if (noteId != null) {
-                val cardUri = Uri.parse("content://$ANKI_AUTHORITY/notes/$noteId/cards")
-                val moveCv = ContentValues().apply { put("deck_id", deckId) }
-                runCatching { resolver.update(cardUri, moveCv, null, null) }
-            }
+            moveNoteCardsToDeck(resolver, inserted, deckId)
             true
         } catch (e: Exception) {
             Logger.log("AnkiDroidExporter: direct API unavailable (${e.message})")
             false
+        }
+    }
+
+    /**
+     * AnkiDroid files a new note's cards under the note type's last-used deck (for Lapis/Kiku that is
+     * often "Mining"). Cards can only be moved one by one, through notes/<id>/cards/<ord>, the way
+     * AnkiDroid's own AddContentApi does it; updating notes/<id>/cards without the ord does nothing.
+     */
+    private fun moveNoteCardsToDeck(resolver: android.content.ContentResolver, noteUri: Uri, deckId: Long) {
+        val cardsUri = Uri.withAppendedPath(noteUri, "cards")
+        val ords = mutableListOf<String>()
+        resolver.query(cardsUri, null, null, null, null)?.use { c ->
+            val ordIdx = c.getColumnIndex("ord")
+            while (c.moveToNext()) {
+                if (ordIdx >= 0) c.getString(ordIdx)?.let { ords += it }
+            }
+        }
+        if (ords.isEmpty()) ords += "0"
+        val moveCv = ContentValues().apply { put("deck_id", deckId) }
+        for (ord in ords) {
+            runCatching { resolver.update(Uri.withAppendedPath(cardsUri, ord), moveCv, null, null) }
+                .onFailure { Logger.log("AnkiDroidExporter: could not move card $ord to deck $deckId: ${it.message}") }
         }
     }
 
@@ -335,24 +352,35 @@ object AnkiDroidExporter {
         return created?.lastPathSegment?.toLongOrNull()
     }
 
+    /**
+     * The note type named in settings; when none is named (or the name matches none), the note type whose
+     * fields best fit the field mapping. Taking the first note type instead filed cards as plain "Basic"
+     * notes even with Kiku/Lapis installed.
+     */
     private fun findModelDetails(
         resolver: android.content.ContentResolver,
         preferredName: String,
     ): Pair<Long, List<String>>? {
-        var fallback: Pair<Long, List<String>>? = null
+        val models = mutableListOf<Triple<Long, String, List<String>>>()
         resolver.query(MODELS_URI, arrayOf("_id", "name", "field_names"), null, null, null)?.use { c ->
             while (c.moveToNext()) {
-                val id = c.getLong(0)
-                val name = c.getString(1).orEmpty()
                 val names = c.getString(2)?.split("\u001F")?.filter { it.isNotBlank() }.orEmpty()
                     .ifEmpty { listOf("Front", "Back") }
-                if (fallback == null) fallback = id to names
-                if (preferredName.isNotBlank() && name.equals(preferredName, ignoreCase = true)) {
-                    return id to names
-                }
+                models += Triple(c.getLong(0), c.getString(1).orEmpty(), names)
             }
         }
-        return fallback
+        if (models.isEmpty()) return null
+        val wanted = preferredName.trim()
+        if (wanted.isNotEmpty()) {
+            models.firstOrNull { it.second.trim().equals(wanted, ignoreCase = true) }
+                ?.let { return it.first to it.third }
+        }
+        val ruleNames = (AnkiFieldMapping.loadRules() + AnkiFieldMapping.kikuPreset())
+            .map { it.fieldName.trim().lowercase() }.toSet()
+        val best = models.maxByOrNull { m -> m.third.count { it.trim().lowercase() in ruleNames } }
+            ?.takeIf { m -> m.third.count { it.trim().lowercase() in ruleNames } >= 3 }
+            ?: models.first()
+        return best.first to best.third
     }
 
     private fun buildFieldsForModel(
@@ -360,7 +388,7 @@ object AnkiDroidExporter {
         realFieldNames: List<String>,
         mediaFileName: String?,
     ): List<String> {
-        val rules = AnkiFieldMapping.loadRules()
+        val rules = AnkiFieldMapping.rulesForModel(realFieldNames)
         val rulesByLower = rules.associateBy { it.fieldName.trim().lowercase() }
 
         // First try exact field-name matching (ideal for Kiku, Lapis, and custom note types).
