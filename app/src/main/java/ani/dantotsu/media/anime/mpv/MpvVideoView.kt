@@ -108,6 +108,9 @@ class MpvVideoView @JvmOverloads constructor(
     var audioPreferenceKey: String? = null
     private var preferredAudioApplied = false
     private var pendingMediaState: PendingMediaState? = null
+    /** The last media handed to loadMedia. Unlike pendingMediaState it is kept after the file loads. */
+    @Volatile
+    private var lastLoadedState: PendingMediaState? = null
     private var lastGoodPositionMs = 0L
     private var wasBackgrounded = false
     private var isInPipMode = false
@@ -794,6 +797,7 @@ class MpvVideoView @JvmOverloads constructor(
             subtitlesEnabled = subtitlesEnabled,
         )
         pendingMediaState = state
+        lastLoadedState = state
         wasBackgrounded = false
         playWhenReady = true
         ensureInitialized()
@@ -946,10 +950,38 @@ class MpvVideoView @JvmOverloads constructor(
 
     fun getCurrentMediaPath(): String? {
         val fromProp = runCatching { mpv?.getPropertyString("path") }.getOrNull()?.takeIf { it.isNotBlank() }
-        return fromProp ?: pendingMediaState?.videoUrl?.takeIf { it.isNotBlank() }
+        return fromProp ?: lastLoadedState?.videoUrl?.takeIf { it.isNotBlank() }
     }
 
-    fun getCurrentMediaHeaders(): Map<String, String> = pendingMediaState?.headers.orEmpty()
+    fun getCurrentMediaHeaders(): Map<String, String> = lastLoadedState?.headers.orEmpty()
+
+    /**
+     * Where the audio being heard comes from, for cutting a sentence clip with FFmpeg: the external audio
+     * track when one is playing (streams with separate audio), else the video URL as it was loaded (not mpv's
+     * "path", which is fd:// for content URIs). Headers are the ones the stream was loaded with, plus mpv's
+     * user agent when the source set none. Blocks on the mpv core, so call it off the main thread.
+     */
+    fun getAudioClipSource(): Pair<String, Map<String, String>>? {
+        if (!isInitialized || isShutdown.get()) return null
+        val m = mpv ?: return null
+        val state = lastLoadedState
+        val externalAudio = runCatching {
+            m.getPropertyString("current-tracks/audio/external-filename")
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        val (url, headers) = when {
+            externalAudio != null -> externalAudio to (
+                state?.audioTracks?.firstOrNull { it.url == externalAudio }?.headers?.takeIf { it.isNotEmpty() }
+                    ?: state?.headers.orEmpty()
+                )
+            state != null && state.videoUrl.isNotBlank() -> state.videoUrl to state.headers
+            else -> (getCurrentMediaPath() ?: return null) to emptyMap()
+        }
+        val withAgent = if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+            val agent = runCatching { m.getPropertyString("user-agent") }.getOrNull()?.takeIf { it.isNotBlank() }
+            if (agent != null) headers + ("User-Agent" to agent) else headers
+        } else headers
+        return url to withAgent
+    }
 
     /** Captures a clean video frame directly via libmpv as a fallback when PixelCopy fails. */
     fun captureScreenshotToFile(outputPath: String): Boolean {

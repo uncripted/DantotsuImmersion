@@ -11,6 +11,7 @@ import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.util.Logger
 import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
 import java.io.FileOutputStream
@@ -102,7 +103,7 @@ object AnkiDroidExporter {
         startMs: Long,
         endMs: Long,
     ): String? {
-        val cleanUrl = mediaUrl.trim()
+        val cleanUrl = toFfmpegInput(context, mediaUrl.trim()) ?: return null
         if (cleanUrl.isEmpty() || endMs <= startMs) return null
 
         val dir = File(context.filesDir, "immersion_media").apply { mkdirs() }
@@ -130,6 +131,16 @@ object AnkiDroidExporter {
         }
         runCatching { mp3File.delete() }
         return null
+    }
+
+    /** FFmpeg cannot open content:// or file:// URIs directly: map them to a SAF handle or a plain path. */
+    private fun toFfmpegInput(context: Context, url: String): String? = when {
+        url.startsWith("content://", ignoreCase = true) -> runCatching {
+            FFmpegKitConfig.getSafParameterForRead(context, Uri.parse(url))
+        }.onFailure { Logger.log("AnkiDroidExporter: no SAF handle for audio source: ${it.message}") }.getOrNull()
+        url.startsWith("file://", ignoreCase = true) -> Uri.parse(url).path
+        url.startsWith("fd://", ignoreCase = true) -> null
+        else -> url
     }
 
     private fun buildAudioArgs(
@@ -251,8 +262,14 @@ object AnkiDroidExporter {
             val ankiMediaName = card.screenshotPath?.let { uploadMediaToAnki(context, File(it)) }
             val ankiAudioName = card.sentenceAudioPath?.let { uploadMediaToAnki(context, File(it)) }
                 ?: card.sentenceAudioFileName
+            val ankiWordAudioName = card.audioFileName
+                ?: WordAudioFetcher.fetch(context, card.expression, card.reading)?.let { path ->
+                    val file = File(path)
+                    uploadMediaToAnki(context, file).also { runCatching { file.delete() } }
+                }
             val cardWithMedia = card.copy(
                 sentenceAudioFileName = ankiAudioName,
+                audioFileName = ankiWordAudioName,
             )
             val fields = buildFieldsForModel(cardWithMedia, realFieldNames, ankiMediaName)
             val cv = ContentValues().apply {
@@ -380,6 +397,9 @@ object AnkiDroidExporter {
         }
         if (!mediaFileName.isNullOrBlank()) {
             append("<br><img src=\"$mediaFileName\">")
+        }
+        if (!card.audioFileName.isNullOrBlank()) {
+            append("<br>[sound:${card.audioFileName}]")
         }
         if (!card.sentenceAudioFileName.isNullOrBlank()) {
             append("<br>[sound:${card.sentenceAudioFileName}]")

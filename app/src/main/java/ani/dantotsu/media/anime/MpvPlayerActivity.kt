@@ -2115,8 +2115,7 @@ class MpvPlayerActivity : AppCompatActivity() {
 
     private fun extractSentenceAudioClip(startMs: Long, endMs: Long): String? {
         if (!playerManager.isInitialized) return null
-        val url = playerManager.mpvView.getCurrentMediaPath() ?: return null
-        val headers = playerManager.mpvView.getCurrentMediaHeaders()
+        val (url, headers) = playerManager.mpvView.getAudioClipSource() ?: return null
         return AnkiDroidExporter.extractSentenceAudio(
             context = this,
             mediaUrl = url,
