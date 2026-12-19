@@ -634,10 +634,16 @@ fun CompactDictionaryPopup(
                                         )
                                         withContext(Dispatchers.Main) {
                                             miningKey = null
+                                            val mediaNote = when {
+                                                state.screenshotPath != null && audioPath != null -> " (img + audio)"
+                                                state.screenshotPath != null -> " (img only)"
+                                                audioPath != null -> " (audio only)"
+                                                else -> ""
+                                            }
                                             onNotify(
                                                 if (outcome == AnkiExportOutcome.COPIED_TO_CLIPBOARD)
                                                     "AnkiDroid not found — card copied to clipboard"
-                                                else "Mined ${match.term} to Anki"
+                                                else "Mined ${match.term}$mediaNote"
                                             )
                                         }
                                     }

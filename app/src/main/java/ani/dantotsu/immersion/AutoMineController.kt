@@ -356,8 +356,9 @@ class AutoMineController(
 
     private fun isTooShortForContext(sentence: String, contentWordCount: Int): Boolean {
         val trimmed = sentence.trim()
+        val minChars = PrefManager.getVal<Int>(PrefName.ImmersionContextMinChars).coerceIn(4, 30)
         val jpChars = countJapaneseChars(trimmed)
-        if (jpChars < 12 || contentWordCount < 3) return true
+        if (jpChars < minChars || contentWordCount < 3) return true
         // Trailing ellipses or dangling connectors indicate the line is a continuation/fragment.
         val tailChars = setOf('…', '・', '、', ',', 'て', 'で', 'が', 'を', 'は', 'に', 'の')
         if (trimmed.lastOrNull() in tailChars) return true
@@ -370,9 +371,13 @@ class AutoMineController(
         currentPosMs: Long,
     ): List<BufferedLine> {
         if (priorLines.isEmpty()) return emptyList()
+        val maxLines = PrefManager.getVal<Int>(PrefName.ImmersionContextMaxLines).coerceIn(1, 6)
+        val maxLookbackMs = PrefManager.getVal<Int>(PrefName.ImmersionContextMaxLookbackSec).coerceIn(10, 90) * 1000L
+        val maxGapMs = PrefManager.getVal<Int>(PrefName.ImmersionContextMaxGapSec).coerceIn(3, 30) * 1000L
+        val targetMinChars = (PrefManager.getVal<Int>(PrefName.ImmersionContextMinChars).coerceIn(4, 30) * 1.5f).toInt()
         val candidates = priorLines
-            .filter { currentPosMs <= 0L || (currentPosMs - it.startMs) in 0L..MAX_CONTEXT_LOOKBACK_MS }
-            .takeLast(3)
+            .filter { currentPosMs <= 0L || (currentPosMs - it.startMs) in 0L..maxLookbackMs }
+            .takeLast(maxLines)
         if (candidates.isEmpty()) return emptyList()
 
         val selected = mutableListOf<BufferedLine>()
@@ -381,13 +386,13 @@ class AutoMineController(
         for (i in candidates.lastIndex downTo 0) {
             val line = candidates[i]
             // Stop walking back across a long silence/scene change.
-            if (nextLineStart > 0L && (nextLineStart - line.endMs) > MAX_LINE_GAP_MS) {
+            if (nextLineStart > 0L && (nextLineStart - line.endMs) > maxGapMs) {
                 break
             }
             selected.add(0, line)
             combinedChars += countJapaneseChars(line.text)
             nextLineStart = line.startMs
-            if (combinedChars >= 18 && selected.size >= 1) {
+            if (combinedChars >= targetMinChars && selected.size >= 1) {
                 break
             }
         }
@@ -408,10 +413,10 @@ class AutoMineController(
 
     companion object {
         private const val COOLDOWN_MS = 2500L
-        private const val MAX_BUFFER_LINES = 8
+        private const val MAX_BUFFER_LINES = 10
         private const val NEXT_LINE_PEEK_MS = 2400L
-        private const val MAX_CONTEXT_LOOKBACK_MS = 22_000L
-        private const val MAX_LINE_GAP_MS = 8_000L
+        private const val MAX_CONTEXT_LOOKBACK_MS = 35_000L
+        private const val MAX_LINE_GAP_MS = 15_000L
 
         fun formatClipWindow(positionMs: Long): String {
             if (positionMs <= 0L) return ""

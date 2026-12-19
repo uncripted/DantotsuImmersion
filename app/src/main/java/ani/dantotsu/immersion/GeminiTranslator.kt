@@ -28,14 +28,72 @@ import uy.kohesive.injekt.api.get
 object GeminiTranslator {
     const val MODEL_FLASH = "gemini-3.8-flash"
     const val MODEL_FLASH_LITE = "gemini-3.5-flash-lite"
-    private const val MODEL = MODEL_FLASH
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    fun configuredModel(): String =
+        PrefManager.getVal<String>(PrefName.ImmersionGeminiModel).trim().ifEmpty { MODEL_FLASH_LITE }
 
     fun hasApiKey(): Boolean =
         PrefManager.getVal<String>(PrefName.ImmersionGeminiApiKey).isNotBlank()
 
     fun isConfigured(): Boolean =
         PrefManager.getVal<Boolean>(PrefName.ImmersionGeminiTranslateOnMine) && hasApiKey()
+
+    /**
+     * Tests the configured Gemini API key and model with a minimal prompt.
+     * Returns Pair(success, humanReadableMessage).
+     */
+    fun testConnection(model: String = configuredModel()): Pair<Boolean, String> {
+        val apiKey = PrefManager.getVal<String>(PrefName.ImmersionGeminiApiKey).trim()
+        if (apiKey.isBlank()) return false to "Gemini API key is not set"
+
+        val payload = buildJsonObject {
+            put("contents", buildJsonArray {
+                add(buildJsonObject {
+                    put("parts", buildJsonArray {
+                        add(buildJsonObject { put("text", "Reply with only: OK") })
+                    })
+                })
+            })
+        }.toString()
+
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+        val startMs = System.currentTimeMillis()
+        return try {
+            val client = Injekt.get<NetworkHelper>().client.newBuilder()
+                .callTimeout(10, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val elapsed = System.currentTimeMillis() - startMs
+                val body = resp.body.string()
+                if (!resp.isSuccessful) {
+                    val errMsg = runCatching {
+                        Mapper.json.parseToJsonElement(body).jsonObject["error"]?.jsonObject?.get("message")?.jsonPrimitive?.contentOrNull
+                    }.getOrNull()?.take(160) ?: body.take(160)
+                    Logger.log("GeminiTranslator: testConnection HTTP ${resp.code}: $errMsg")
+                    return false to "HTTP ${resp.code} ($model): $errMsg"
+                }
+                val reply = runCatching {
+                    Mapper.json.parseToJsonElement(body).jsonObject["candidates"]
+                        ?.jsonArray?.firstOrNull()?.jsonObject?.get("content")
+                        ?.jsonObject?.get("parts")?.jsonArray?.firstOrNull()
+                        ?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull?.trim()
+                }.getOrNull()
+                if (reply.isNullOrBlank()) {
+                    false to "Connected ($model), but empty response"
+                } else {
+                    true to "Connected ($model) in ${elapsed}ms"
+                }
+            }
+        } catch (e: Exception) {
+            Logger.log("GeminiTranslator: testConnection error: ${e.message}")
+            false to "Connection failed ($model): ${e.message ?: e::class.java.simpleName}"
+        }
+    }
 
     /**
      * Transcribes Japanese text from a cropped manga speech bubble or anime subtitle band
@@ -45,7 +103,7 @@ object GeminiTranslator {
     fun ocrImage(
         bitmap: Bitmap,
         isMangaBubble: Boolean,
-        model: String = MODEL_FLASH,
+        model: String = configuredModel(),
     ): String? {
         val apiKey = PrefManager.getVal<String>(PrefName.ImmersionGeminiApiKey).trim()
         if (apiKey.isBlank() || bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
@@ -144,7 +202,8 @@ object GeminiTranslator {
             })
         }.toString()
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent?key=$apiKey"
+        val model = configuredModel()
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
         return try {
             val client = Injekt.get<NetworkHelper>().client
             val req = Request.Builder()
@@ -153,7 +212,7 @@ object GeminiTranslator {
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    Logger.log("GeminiTranslator: HTTP ${resp.code}")
+                    Logger.log("GeminiTranslator ($model): HTTP ${resp.code}")
                     return null
                 }
                 val body = resp.body.string()

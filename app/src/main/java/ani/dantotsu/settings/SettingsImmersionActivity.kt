@@ -271,6 +271,34 @@ object ImmersionScreen : SettingsScreen(
                 icon = R.drawable.vpn_key_24,
                 secret = true,
             ),
+            textPrefRow(
+                key = PrefName.ImmersionGeminiModel,
+                title = R.string.immersion_gemini_model,
+                summary = R.string.immersion_gemini_model_desc,
+                icon = R.drawable.ic_round_auto_awesome_24,
+                secret = false,
+            ),
+            actionRow(
+                id = "immersion_gemini_test",
+                title = R.string.immersion_gemini_test,
+                summary = R.string.immersion_gemini_test_desc,
+                icon = R.drawable.ic_round_auto_awesome_24,
+                onClick = { host, _ ->
+                    val act = host.activity
+                    snackString(act.getString(R.string.immersion_gemini_testing), act)
+                    act.lifecycleScope.launch(Dispatchers.IO) {
+                        val (ok, message) = ani.dantotsu.immersion.GeminiTranslator.testConnection()
+                        withContext(Dispatchers.Main) {
+                            act.customAlertDialog().apply {
+                                setTitle(if (ok) "Gemini Connected" else "Gemini Connection Failed")
+                                setMessage(message)
+                                setPosButton(act.getString(android.R.string.ok))
+                                show()
+                            }
+                        }
+                    }
+                },
+            ),
             switchRow(
                 key = PrefName.ImmersionGeminiTranslateOnMine,
                 title = R.string.immersion_gemini_translate,
@@ -345,6 +373,51 @@ object ImmersionScreen : SettingsScreen(
                 title = R.string.immersion_auto_context_expand,
                 summary = R.string.immersion_auto_context_expand_desc,
                 icon = R.drawable.ic_round_subtitles_24,
+                refresh = true,
+            ),
+            stepperRow(
+                key = PrefName.ImmersionContextMinChars,
+                title = R.string.immersion_context_min_chars,
+                summary = R.string.immersion_context_min_chars_desc,
+                icon = R.drawable.ic_round_subtitles_24,
+                from = 4f,
+                to = 30f,
+                step = 2f,
+                format = { _, v -> "${v.toInt()} chars" },
+                enabled = { PrefManager.getVal(PrefName.ImmersionAutoContextExpand) },
+            ),
+            stepperRow(
+                key = PrefName.ImmersionContextMaxLines,
+                title = R.string.immersion_context_max_lines,
+                summary = R.string.immersion_context_max_lines_desc,
+                icon = R.drawable.ic_round_subtitles_24,
+                from = 1f,
+                to = 6f,
+                step = 1f,
+                format = { _, v -> "${v.toInt()} line(s)" },
+                enabled = { PrefManager.getVal(PrefName.ImmersionAutoContextExpand) },
+            ),
+            stepperRow(
+                key = PrefName.ImmersionContextMaxLookbackSec,
+                title = R.string.immersion_context_lookback_sec,
+                summary = R.string.immersion_context_lookback_sec_desc,
+                icon = R.drawable.ic_round_refresh_24,
+                from = 10f,
+                to = 90f,
+                step = 5f,
+                format = { _, v -> "${v.toInt()}s" },
+                enabled = { PrefManager.getVal(PrefName.ImmersionAutoContextExpand) },
+            ),
+            stepperRow(
+                key = PrefName.ImmersionContextMaxGapSec,
+                title = R.string.immersion_context_max_gap_sec,
+                summary = R.string.immersion_context_max_gap_sec_desc,
+                icon = R.drawable.ic_round_refresh_24,
+                from = 3f,
+                to = 30f,
+                step = 1f,
+                format = { _, v -> "${v.toInt()}s" },
+                enabled = { PrefManager.getVal(PrefName.ImmersionAutoContextExpand) },
             ),
             actionRow(
                 id = "immersion_known_words_decks",

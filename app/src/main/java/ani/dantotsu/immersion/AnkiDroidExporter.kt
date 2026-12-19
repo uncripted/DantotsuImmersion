@@ -114,18 +114,21 @@ object AnkiDroidExporter {
             cleanUrl.startsWith("https://", ignoreCase = true)
 
         val mp3File = File(dir, "audio_$ts.mp3")
-        val mp3Args = buildAudioArgs(cleanUrl, headers, isHttp, startSec, durationSec, mp3File.absolutePath, useAacFallback = false)
-        if (runFfmpegAudio(mp3Args, mp3File)) {
-            return mp3File.absolutePath
-        }
-        runCatching { mp3File.delete() }
-
         val m4aFile = File(dir, "audio_$ts.m4a")
-        val m4aArgs = buildAudioArgs(cleanUrl, headers, isHttp, startSec, durationSec, m4aFile.absolutePath, useAacFallback = true)
+        val isAdaptive = cleanUrl.contains(".m3u8", ignoreCase = true) || cleanUrl.contains(".mpd", ignoreCase = true)
+
+        // Try AAC (.m4a) first because FFmpegKit always bundles the native AAC encoder.
+        val m4aArgs = buildAudioArgs(cleanUrl, headers, isHttp, isAdaptive, startSec, durationSec, m4aFile.absolutePath, useMp3 = false)
         if (runFfmpegAudio(m4aArgs, m4aFile)) {
             return m4aFile.absolutePath
         }
         runCatching { m4aFile.delete() }
+
+        val mp3Args = buildAudioArgs(cleanUrl, headers, isHttp, isAdaptive, startSec, durationSec, mp3File.absolutePath, useMp3 = true)
+        if (runFfmpegAudio(mp3Args, mp3File)) {
+            return mp3File.absolutePath
+        }
+        runCatching { mp3File.delete() }
         return null
     }
 
@@ -133,18 +136,20 @@ object AnkiDroidExporter {
         url: String,
         headers: Map<String, String>,
         isHttp: Boolean,
+        isAdaptive: Boolean,
         startSec: Double,
         durationSec: Double,
         outPath: String,
-        useAacFallback: Boolean,
+        useMp3: Boolean,
     ): Array<String> = buildList {
+        add("-nostdin")
         add("-y")
         if (isHttp && headers.isNotEmpty()) {
             val headerBlob = headers.entries.joinToString("\r\n") { "${it.key}: ${it.value}" } + "\r\n"
             add("-headers")
             add(headerBlob)
         }
-        if (isHttp) {
+        if (isHttp && !isAdaptive) {
             add("-reconnect")
             add("1")
             add("-reconnect_streamed")
@@ -163,16 +168,18 @@ object AnkiDroidExporter {
         add("1")
         add("-ar")
         add("24000")
-        if (useAacFallback) {
-            add("-c:a")
-            add("aac")
-            add("-b:a")
-            add("64k")
-        } else {
+        if (useMp3) {
             add("-c:a")
             add("libmp3lame")
             add("-b:a")
             add("64k")
+        } else {
+            add("-c:a")
+            add("aac")
+            add("-b:a")
+            add("64k")
+            add("-movflags")
+            add("+faststart")
         }
         add(outPath)
     }.toTypedArray()
