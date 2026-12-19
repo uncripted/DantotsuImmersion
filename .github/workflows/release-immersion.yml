@@ -54,23 +54,21 @@ jobs:
           chmod +x ./gradlew
           ./gradlew assembleGoogleDebug --no-daemon
 
+      - name: Check release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          notes="release-notes/${GITHUB_REF_NAME}.md"
+          if [ ! -s "$notes" ]; then
+            echo "::error::Missing $notes. Write this release's notes there before tagging."
+            exit 1
+          fi
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: "DantotsuImmersion ${{ github.ref_name }}"
-          generate_release_notes: true
-          body: |
-            ## DantotsuImmersion ${{ github.ref_name }}
-            Japanese language immersion fork of Dantotsu integrating Chimahon-style immersion tools, Jimaku auto-subtitles, SeAnime-style extension health checking, and asbplayer-style Anki annotations & auto-mining.
-
-            ### Highlights
-            - **Full Keiyoushi `index.pb` & Mihon 1.6 Extension Support**: Unknown-field-tolerant protobuf decoder, Mihon 1.6 model compatibility (`SManga.contentRating`, `trackers`, `Page.musicKey`, `SChapter.hasMusic`, `SMangaUpdate`), instant private installs, and 1-tap **Add Keiyoushi (`index.pb`)** in Verified Sources.
-            - **Integrated Nyaa Raws Streamers (Anime & Manga)**: Built-in SeAnime-style **Nyaa Raws [RAW]** torrent search and live streaming for both Anime and Manga (`.cbz`/`.zip`/image folders) with instant `.torrent` metadata loading.
-            - **Clean Raw Source Handling & Zero Infinite Loaders**: `[RAW]` cosmetic badges, official AniList Japanese `native` title search (no more multi-language synonym spam), and strict timeouts that cleanly terminate empty/dead sources instead of spinning forever.
-            - **Faster Manga Loading**: Instant chapter open (lazy `getImageUrl` resolution), single-download AVIF/JXL decoding, in-flight bitmap deduplication shared with OCR, and next-3-pages background prefetch.
-            - **Jimaku API, Direct Clickable Subtitles & Dual Popup Modes**: Auto-fetches Japanese subtitles, Compact Yomitan floating popup or Full bottom sheet with Jidoujisho-style tags, frequency badges, and highlighted examples.
-            - **AnkiDroid Sync, Kiku Field Mapping & Smart Auto-Mining**: Android 11+ AnkiDroid `<queries>` + runtime permission support, live Kiku/custom field auto-detection (`IsCloze`, etc.), known-word lemma annotations, rarity cap, context-buffered auto-mining, and Gemini translations.
+          body_path: release-notes/${{ github.ref_name }}.md
           files: |
             app/build/outputs/apk/google/debug/app-google-arm64-v8a-debug.apk
             app/build/outputs/apk/google/debug/app-google-universal-debug.apk
