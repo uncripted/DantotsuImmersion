@@ -1532,14 +1532,14 @@ class MangaReaderActivity : AppCompatActivity() {
                             onDismiss = { dismissMangaPopup() },
                             onOpenFullSheet = {
                                 dismissMangaPopup()
-                                DictionaryLookupSheet.newInstance(
+                                showMangaLookupSheet(DictionaryLookupSheet.newInstance(
                                     sentence = popup.sentence,
                                     startOffset = popup.startOffset,
                                     endOffset = popup.endOffset,
                                     sourceTitle = popup.sourceTitle,
                                     clipWindow = popup.clipWindow,
                                     screenshotPath = popup.screenshotPath,
-                                ).show(supportFragmentManager, "DictionaryLookupSheet")
+                                ))
                             },
                             onNotify = { msg -> snackString(msg, this@MangaReaderActivity) },
                             onSelectToken = { start, end ->
@@ -1605,6 +1605,43 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private val refinedBubbleCache = java.util.concurrent.ConcurrentHashMap<String, ani.dantotsu.immersion.RefinedBubbleResult>()
+
+    /** The last tapped bubble and a copy of its page, so the full lookup sheet can run OCR on it again. */
+    private class OcrRerunTarget(
+        val page: Bitmap,
+        val bubble: ani.dantotsu.immersion.MangaOcrBubble,
+        val pageKey: String,
+        val filterFurigana: Boolean,
+    )
+    @Volatile private var ocrRerunTarget: OcrRerunTarget? = null
+
+    /** Shows the full lookup sheet with Rerun OCR wired to the bubble that was tapped last. */
+    private fun showMangaLookupSheet(sheet: DictionaryLookupSheet) {
+        val target = ocrRerunTarget
+        if (target != null) {
+            sheet.onRerunOcr = { engine ->
+                withContext(Dispatchers.IO) {
+                    if (target.page.isRecycled) return@withContext null
+                    val refined = ImmersionOcrHelper.refineMangaBubbleDetailed(
+                        context = this@MangaReaderActivity,
+                        pageBitmap = target.page,
+                        bubble = target.bubble,
+                        filterFurigana = target.filterFurigana,
+                        engine = engine,
+                    )
+                    val text = refined.text.trim()
+                    if (text.isNotEmpty()) {
+                        // Later taps on this bubble show the corrected text with the engine set in settings.
+                        val defaultEngine = PrefManager.getVal<Int>(PrefName.ImmersionMangaOcrEngine)
+                        val key = "${target.pageKey}|${target.bubble.boundingBox.toShortString()}|${target.filterFurigana}|$defaultEngine"
+                        refinedBubbleCache[key] = refined.copy(text = text)
+                    }
+                    text.ifEmpty { null }
+                }
+            }
+        }
+        sheet.show(supportFragmentManager, "DictionaryLookupSheet")
+    }
     private var lastRefinedBubbleSentence: String? = null
     private var activeRefineJob: kotlinx.coroutines.Job? = null
 
@@ -2118,6 +2155,14 @@ class MangaReaderActivity : AppCompatActivity() {
             }.getOrNull()
         } else null
 
+        if (!hit.isFuriganaHit && coordBitmap != null && !coordBitmap.isRecycled) {
+            runCatching { coordBitmap.copy(coordBitmap.config ?: Bitmap.Config.ARGB_8888, false) }.getOrNull()?.let { copy ->
+                ocrRerunTarget = OcrRerunTarget(copy, hit.bubble, pageKey, filterFurigana)
+            }
+        } else {
+            ocrRerunTarget = null
+        }
+
         val engine = PrefManager.getVal<Int>(PrefName.ImmersionMangaOcrEngine)
         val cacheKey = "$pageKey|${hit.bubble.boundingBox.toShortString()}|$filterFurigana|$engine"
         val canRefine = !hit.isFuriganaHit &&
@@ -2226,14 +2271,14 @@ class MangaReaderActivity : AppCompatActivity() {
                         )
                         withContext(Dispatchers.Main) {
                             if (!isFinishing && !isDestroyed) {
-                                DictionaryLookupSheet.newInstance(
+                                showMangaLookupSheet(DictionaryLookupSheet.newInstance(
                                     sentence = finalSentence,
                                     startOffset = newStart,
                                     endOffset = newEnd,
                                     sourceTitle = title,
                                     clipWindow = "p.${currentChapterPage}",
                                     screenshotPath = screenshotPath,
-                                ).show(supportFragmentManager, "DictionaryLookupSheet")
+                                ))
                             }
                         }
                     } finally {
@@ -2241,14 +2286,14 @@ class MangaReaderActivity : AppCompatActivity() {
                     }
                 }
             } else {
-                DictionaryLookupSheet.newInstance(
+                showMangaLookupSheet(DictionaryLookupSheet.newInstance(
                     sentence = initialSentence,
                     startOffset = initialStart,
                     endOffset = initialEnd,
                     sourceTitle = title,
                     clipWindow = "p.${currentChapterPage}",
                     screenshotPath = screenshotPath,
-                ).show(supportFragmentManager, "DictionaryLookupSheet")
+                ))
             }
         }
         if (!launchedAsyncJob && ownsCoordBitmap && coordBitmap != null && !coordBitmap.isRecycled) {

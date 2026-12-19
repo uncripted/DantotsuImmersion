@@ -1814,6 +1814,13 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="immersion_lookup_no_results">No dictionary matches found</string>
     <string name="immersion_lookup_no_subtitle">No active subtitle to look up</string>
     <string name="immersion_copy">Copy</string>
+    <string name="immersion_rerun_ocr">Rerun OCR</string>
+    <string name="immersion_rerun_ocr_running">Reading the bubble again…</string>
+    <string name="immersion_rerun_ocr_empty">OCR found no text in this bubble</string>
+    <string name="immersion_translate">Translate</string>
+    <string name="immersion_translating">Translating…</string>
+    <string name="immersion_translate_needs_key">Add a Gemini API key in Immersion settings to translate</string>
+    <string name="immersion_translate_failed">Translation failed</string>
     <string name="immersion_copied">Copied</string>
     <string name="immersion_dictionaries_short">Dictionaries</string>
     <string name="immersion_dict_import">Import ZIP</string>

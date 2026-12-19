@@ -19,6 +19,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -62,6 +64,12 @@ import kotlinx.coroutines.withContext
  * rendered with Jidoujisho-grade styling.
  */
 class DictionaryLookupSheet : ComposeBottomSheetFragment() {
+    /**
+     * Set by the manga reader: reads the tapped bubble again with the given OCR engine and returns
+     * the new text (null when nothing was read). Not kept across recreation, so the button hides then.
+     */
+    var onRerunOcr: (suspend (engine: Int) -> String?)? = null
+
 
     override val opensOverImmersiveScreen: Boolean get() = true
 
@@ -96,7 +104,13 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
         val knownStore = remember(context) { AnkiKnownWordsStore.getInstance(context) }
         val dbRevision by knownStore.revision.collectAsState()
 
-        val sentence = arguments?.getString(ARG_SENTENCE).orEmpty()
+        val argSentence = arguments?.getString(ARG_SENTENCE).orEmpty()
+        var sentence by remember { mutableStateOf(argSentence) }
+        var translation by remember(sentence) { mutableStateOf<String?>(null) }
+        var translating by remember { mutableStateOf(false) }
+        var rerunning by remember { mutableStateOf(false) }
+        var engineMenuOpen by remember { mutableStateOf(false) }
+        val rerun = onRerunOcr
         val initialStart = arguments?.getInt(ARG_START_OFFSET, 0) ?: 0
         val initialEnd = arguments?.getInt(ARG_END_OFFSET, -1) ?: -1
         val sourceTitle = arguments?.getString(ARG_SOURCE_TITLE)
@@ -105,10 +119,10 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
         val audioStartMs = arguments?.getLong(ARG_AUDIO_START_MS, -1L) ?: -1L
         val audioEndMs = arguments?.getLong(ARG_AUDIO_END_MS, -1L) ?: -1L
 
-        var startOffset by remember(sentence) {
+        var startOffset by remember {
             mutableIntStateOf(initialStart.coerceIn(0, (sentence.length - 1).coerceAtLeast(0)))
         }
-        var endOffset by remember(sentence) {
+        var endOffset by remember {
             mutableIntStateOf(if (initialEnd > initialStart) initialEnd.coerceAtMost(sentence.length) else -1)
         }
         var loading by remember { mutableStateOf(true) }
@@ -235,6 +249,81 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                     }
                 }
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        enabled = !translating && sentence.isNotBlank(),
+                        onClick = {
+                            if (!GeminiTranslator.hasApiKey()) {
+                                snackString(getString(R.string.immersion_translate_needs_key), activity)
+                                return@TextButton
+                            }
+                            translating = true
+                            val focus = if (endOffset > startOffset) sentence.substring(startOffset, endOffset.coerceAtMost(sentence.length)) else null
+                            coroutineScope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    runCatching { GeminiTranslator.translateSentence(sentence, focus) }.getOrNull()
+                                }
+                                translating = false
+                                if (result.isNullOrBlank()) {
+                                    snackString(getString(R.string.immersion_translate_failed), activity)
+                                } else {
+                                    translation = result.trim()
+                                }
+                            }
+                        },
+                    ) {
+                        Text(
+                            getString(if (translating) R.string.immersion_translating else R.string.immersion_translate),
+                            fontFamily = PoppinsFamily,
+                        )
+                    }
+                    if (rerun != null) {
+                        Box {
+                            TextButton(enabled = !rerunning, onClick = { engineMenuOpen = true }) {
+                                Text(
+                                    getString(if (rerunning) R.string.immersion_rerun_ocr_running else R.string.immersion_rerun_ocr),
+                                    fontFamily = PoppinsFamily,
+                                )
+                            }
+                            DropdownMenu(expanded = engineMenuOpen, onDismissRequest = { engineMenuOpen = false }) {
+                                rerunEngines().forEach { (engine, label) ->
+                                    DropdownMenuItem(
+                                        text = { Text(getString(label), fontFamily = PoppinsFamily) },
+                                        onClick = {
+                                            engineMenuOpen = false
+                                            rerunning = true
+                                            coroutineScope.launch {
+                                                val newText = runCatching { rerun(engine) }.getOrNull()
+                                                rerunning = false
+                                                if (newText.isNullOrBlank()) {
+                                                    snackString(getString(R.string.immersion_rerun_ocr_empty), activity)
+                                                } else {
+                                                    sentence = newText
+                                                    startOffset = 0
+                                                    endOffset = -1
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                translation?.let { text ->
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = PoppinsFamily,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+
                 Spacer(Modifier.height(12.dp))
 
                 when {
@@ -358,6 +447,15 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
         private const val ARG_SCREENSHOT_PATH = "screenshot_path"
         private const val ARG_AUDIO_START_MS = "audio_start_ms"
         private const val ARG_AUDIO_END_MS = "audio_end_ms"
+
+        /** OCR engines offered by Rerun OCR, with their labels; the fast page OCR is left out. */
+        private fun rerunEngines(): List<Pair<Int, Int>> = listOf(
+            ImmersionOcrHelper.ENGINE_ENHANCED_CROP to R.string.immersion_ocr_engine_enhanced,
+            ImmersionOcrHelper.ENGINE_GOOGLE_LENS to R.string.immersion_ocr_engine_google_lens,
+            ImmersionOcrHelper.ENGINE_MANGA_OCR to R.string.immersion_ocr_engine_manga_ocr,
+            ImmersionOcrHelper.ENGINE_GEMINI_FLASH to R.string.immersion_ocr_engine_gemini_flash,
+            ImmersionOcrHelper.ENGINE_GEMINI_FLASH_LITE to R.string.immersion_ocr_engine_gemini_lite,
+        )
 
         fun newInstance(
             sentence: String,
