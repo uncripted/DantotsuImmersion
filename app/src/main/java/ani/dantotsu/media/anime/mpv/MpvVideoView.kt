@@ -983,6 +983,30 @@ class MpvVideoView @JvmOverloads constructor(
         return url to withAgent
     }
 
+    /**
+     * Writes the already-downloaded stream data between [startMs] and [endMs] from mpv's demuxer cache
+     * to [outputPath] (container from its extension, e.g. .mkv). No network request is made, so it
+     * works for encrypted HLS and sources that need cookies. Blocks; call off the main thread.
+     */
+    fun dumpCacheRange(startMs: Long, endMs: Long, outputPath: String): Boolean {
+        if (!isInitialized || isShutdown.get()) return false
+        val m = mpv ?: return false
+        return try {
+            val out = File(outputPath)
+            out.delete()
+            m.command(
+                "dump-cache",
+                String.format(java.util.Locale.ROOT, "%.3f", startMs.coerceAtLeast(0L) / 1000.0),
+                String.format(java.util.Locale.ROOT, "%.3f", endMs / 1000.0),
+                outputPath,
+            )
+            out.exists() && out.length() > 1024L
+        } catch (e: Exception) {
+            Logger.log("MpvVideoView: dump-cache failed: ${e.message}")
+            false
+        }
+    }
+
     /** Captures a clean video frame directly via libmpv as a fallback when PixelCopy fails. */
     fun captureScreenshotToFile(outputPath: String): Boolean {
         if (!isInitialized || isShutdown.get()) return false

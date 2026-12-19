@@ -2118,6 +2118,22 @@ class MpvPlayerActivity : AppCompatActivity() {
 
     private fun extractSentenceAudioClip(startMs: Long, endMs: Long): String? {
         if (!playerManager.isInitialized) return null
+        // First cut the clip from what mpv already buffered: instant, and no second download that can
+        // fail on HLS keys, TLS or cookies.
+        val dump = java.io.File(cacheDir, "sentence_dump_${java.lang.System.currentTimeMillis()}.mkv")
+        try {
+            if (playerManager.mpvView.dumpCacheRange(startMs, endMs, dump.absolutePath)) {
+                AnkiDroidExporter.extractSentenceAudio(
+                    context = this,
+                    mediaUrl = dump.absolutePath,
+                    headers = emptyMap(),
+                    startMs = 0L,
+                    endMs = endMs - startMs,
+                )?.let { return it }
+            }
+        } finally {
+            dump.delete()
+        }
         val (url, headers) = playerManager.mpvView.getAudioClipSource() ?: return null
         return AnkiDroidExporter.extractSentenceAudio(
             context = this,

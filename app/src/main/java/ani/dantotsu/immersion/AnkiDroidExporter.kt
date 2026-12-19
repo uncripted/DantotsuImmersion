@@ -110,6 +110,26 @@ object AnkiDroidExporter {
         val cleanUrl = toFfmpegInput(context, mediaUrl.trim()) ?: return null
         if (cleanUrl.isEmpty() || endMs <= startMs) return null
 
+        // HLS: fetch just the needed segments with the app's own HTTP client and cut the clip from
+        // that local file. FFmpeg's own HLS requests fail on encrypted streams (see HlsClipDownloader).
+        if (cleanUrl.startsWith("http", ignoreCase = true) && cleanUrl.contains(".m3u8", ignoreCase = true)) {
+            val clip = HlsClipDownloader.download(cleanUrl, headers, startMs.coerceAtLeast(0L), endMs, context.cacheDir)
+            if (clip != null) {
+                try {
+                    val local = extractSentenceAudio(
+                        context = context,
+                        mediaUrl = clip.file.absolutePath,
+                        headers = emptyMap(),
+                        startMs = clip.offsetMs,
+                        endMs = clip.offsetMs + (endMs - startMs.coerceAtLeast(0L)),
+                    )
+                    if (local != null) return local
+                } finally {
+                    clip.file.delete()
+                }
+            }
+        }
+
         val dir = File(context.filesDir, "immersion_media").apply { mkdirs() }
         val clampedStartMs = startMs.coerceAtLeast(0L)
         val durationSec = ((endMs - clampedStartMs).coerceIn(500L, 25_000L)) / 1000.0
@@ -119,23 +139,27 @@ object AnkiDroidExporter {
             cleanUrl.startsWith("https://", ignoreCase = true)
 
         val caFile = File(context.filesDir, "mpv_config/cacert.pem").takeIf { it.exists() }?.absolutePath
-        val mp3File = File(dir, "audio_$ts.mp3")
-        val m4aFile = File(dir, "audio_$ts.m4a")
         val isAdaptive = cleanUrl.contains(".m3u8", ignoreCase = true) || cleanUrl.contains(".mpd", ignoreCase = true)
 
-        // Try AAC (.m4a) first because FFmpegKit always bundles the native AAC encoder.
-        val m4aArgs = buildAudioArgs(cleanUrl, headers, isHttp, isAdaptive, startSec, durationSec, m4aFile.absolutePath, useMp3 = false, caFile = caFile)
-        if (runFfmpegAudio(m4aArgs, m4aFile)) {
-            return m4aFile.absolutePath
+        // The bundled FFmpegKit build has no audio encoders (only mjpeg and png), so the clip is cut
+        // by copying the source's audio as it is: AAC into .m4a, anything else into .mka. The encoder
+        // attempts stay last for builds that do have them.
+        for (mode in AudioClipMode.entries) {
+            val out = File(dir, "audio_$ts.${mode.extension}")
+            val args = buildAudioArgs(cleanUrl, headers, isHttp, isAdaptive, startSec, durationSec, out.absolutePath, mode, caFile)
+            if (runFfmpegAudio(args, out)) return out.absolutePath
+            runCatching { out.delete() }
+            // Encoding a network source again only repeats the download that just failed or timed out.
+            if (isHttp && mode == AudioClipMode.COPY_MKA) return null
         }
-        runCatching { m4aFile.delete() }
-
-        val mp3Args = buildAudioArgs(cleanUrl, headers, isHttp, isAdaptive, startSec, durationSec, mp3File.absolutePath, useMp3 = true, caFile = caFile)
-        if (runFfmpegAudio(mp3Args, mp3File)) {
-            return mp3File.absolutePath
-        }
-        runCatching { mp3File.delete() }
         return null
+    }
+
+    private enum class AudioClipMode(val extension: String) {
+        COPY_M4A("m4a"),
+        COPY_MKA("mka"),
+        ENCODE_AAC("m4a"),
+        ENCODE_MP3("mp3"),
     }
 
     /** FFmpeg cannot open content:// or file:// URIs directly: map them to a SAF handle or a plain path. */
@@ -156,7 +180,7 @@ object AnkiDroidExporter {
         startSec: Double,
         durationSec: Double,
         outPath: String,
-        useMp3: Boolean,
+        mode: AudioClipMode,
         caFile: String?,
     ): Array<String> = buildList {
         add("-nostdin")
@@ -191,29 +215,52 @@ object AnkiDroidExporter {
         add("-t")
         add(String.format(Locale.ROOT, "%.3f", durationSec))
         add("-vn")
-        add("-ac")
-        add("1")
-        add("-ar")
-        add("24000")
-        if (useMp3) {
-            add("-c:a")
-            add("libmp3lame")
-            add("-b:a")
-            add("64k")
-        } else {
-            add("-c:a")
-            add("aac")
-            add("-b:a")
-            add("64k")
-            add("-movflags")
-            add("+faststart")
+        add("-sn")
+        add("-map")
+        add("0:a:0")
+        when (mode) {
+            AudioClipMode.COPY_M4A -> {
+                add("-c:a")
+                add("copy")
+                // AAC from a .ts or HLS stream is in ADTS framing, which MP4 cannot hold as it is.
+                add("-bsf:a")
+                add("aac_adtstoasc")
+                add("-movflags")
+                add("+faststart")
+            }
+            AudioClipMode.COPY_MKA -> {
+                add("-c:a")
+                add("copy")
+            }
+            AudioClipMode.ENCODE_AAC, AudioClipMode.ENCODE_MP3 -> {
+                add("-ac")
+                add("1")
+                add("-ar")
+                add("24000")
+                add("-c:a")
+                add(if (mode == AudioClipMode.ENCODE_MP3) "libmp3lame" else "aac")
+                add("-b:a")
+                add("64k")
+                if (mode == AudioClipMode.ENCODE_AAC) {
+                    add("-movflags")
+                    add("+faststart")
+                }
+            }
         }
         add(outPath)
     }.toTypedArray()
 
     private fun runFfmpegAudio(args: Array<String>, outFile: File): Boolean {
         return try {
-            val session = FFmpegKit.executeWithArguments(args)
+            // A stream that keeps failing (segments, keys) can make FFmpeg retry for minutes while the
+            // Mine button spins: give up after 25 seconds.
+            val done = java.util.concurrent.CountDownLatch(1)
+            val session = FFmpegKit.executeWithArgumentsAsync(args) { done.countDown() }
+            if (!done.await(25, java.util.concurrent.TimeUnit.SECONDS)) {
+                FFmpegKit.cancel(session.getSessionId())
+                Logger.log("AnkiDroidExporter: audio extract timed out")
+                return false
+            }
             val rc = session.getReturnCode()
             val ok = ReturnCode.isSuccess(rc) && outFile.exists() && outFile.length() > 256L
             if (!ok) {
