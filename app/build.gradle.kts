@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android)
     alias(libs.plugins.serialization)
@@ -57,7 +59,7 @@ val immersionSigning: Pair<File, String>? = run {
     }
     val propsFile = rootProject.file("keystore.properties")
     if (!propsFile.exists()) return@run null
-    val props = java.util.Properties().apply { propsFile.inputStream().use { load(it) } }
+    val props = Properties().apply { propsFile.inputStream().use { load(it) } }
     val store = props.getProperty("storeFile") ?: return@run null
     val pass = props.getProperty("storePassword") ?: return@run null
     rootProject.file(store) to pass
