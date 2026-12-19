@@ -42,6 +42,8 @@ class AutoMineController(
         val text: String,
         val startMs: Long,
         var endMs: Long,
+        /** True when the times come from the subtitle file rather than from when the line was seen. */
+        val exact: Boolean = false,
     )
 
     private data class PendingShortCandidate(
@@ -68,11 +70,21 @@ class AutoMineController(
      * Expands a short/low-context subtitle line using cached prior lines from the ring buffer.
      * Used by BOTH manual mining (tap subtitle -> popup/sheet) and hands-free auto-mining.
      */
-    fun expandContextForManualMine(sentence: String, positionMs: Long): ExpandedSentenceContext {
+    fun expandContextForManualMine(
+        sentence: String,
+        positionMs: Long,
+        cueTiming: Pair<Long, Long>? = null,
+    ): ExpandedSentenceContext {
         val clean = sentence.trim()
-        val estStartMs = recentBuffer.lastOrNull { it.text == clean }?.startMs
-            ?: (positionMs - 1500L).coerceAtLeast(0L)
-        val estEndMs = (positionMs + 2500L).coerceAtLeast(estStartMs + 2000L)
+        val buffered = recentBuffer.lastOrNull { it.text == clean }
+        val (estStartMs, estEndMs) = when {
+            cueTiming != null -> padClip(cueTiming.first, cueTiming.second)
+            buffered?.exact == true -> padClip(buffered.startMs, buffered.endMs)
+            else -> {
+                val start = buffered?.startMs ?: (positionMs - 1500L).coerceAtLeast(0L)
+                start to (positionMs + 2500L).coerceAtLeast(start + 2000L)
+            }
+        }
 
         if (!PrefManager.getVal<Boolean>(PrefName.ImmersionAutoContextExpand)) {
             return ExpandedSentenceContext(
@@ -115,7 +127,7 @@ class AutoMineController(
         }
 
         val combined = buildContextSentence(attached.joinToString(" ") { it.text }, clean, "")
-        val combinedStart = attached.first().startMs.coerceAtMost(estStartMs)
+        val combinedStart = priorLineClipStart(attached.first()).coerceAtMost(estStartMs)
         return ExpandedSentenceContext(
             sentence = combined,
             startMs = combinedStart,
@@ -129,6 +141,7 @@ class AutoMineController(
     fun onSubtitleLine(
         sentence: String,
         positionMs: Long,
+        cueTiming: Pair<Long, Long>? = null,
         sourceTitle: String?,
         captureFrame: (onResult: (Bitmap?) -> Unit) -> Unit,
     ) {
@@ -136,7 +149,7 @@ class AutoMineController(
         if (clean.isEmpty()) {
             // Update the end timestamp of the active subtitle line when it disappears.
             recentBuffer.lastOrNull()?.let { last ->
-                if (positionMs > last.startMs) {
+                if (!last.exact && positionMs > last.startMs) {
                     last.endMs = maxOf(last.endMs, positionMs)
                 }
             }
@@ -146,7 +159,7 @@ class AutoMineController(
 
         // Close out the previous line's endMs using the new line's start timestamp.
         recentBuffer.lastOrNull()?.let { prev ->
-            if (positionMs > prev.startMs && positionMs - prev.startMs < 15_000L) {
+            if (!prev.exact && positionMs > prev.startMs && positionMs - prev.startMs < 15_000L) {
                 prev.endMs = positionMs
             }
         }
@@ -161,7 +174,7 @@ class AutoMineController(
                 pending.sentence,
                 clean,
             )
-            val audioStart = pending.priorLines.firstOrNull()?.startMs ?: pending.startMs
+            val audioStart = pending.priorLines.firstOrNull()?.let { priorLineClipStart(it) } ?: pending.startMs
             val audioEnd = (positionMs + 2600L).coerceAtLeast(pending.endMs)
             scope.launch(Dispatchers.IO) {
                 finalizeMineBatch(
@@ -177,8 +190,9 @@ class AutoMineController(
 
         // Snapshot prior lines BEFORE pushing current line into the buffer.
         val priorSnapshot = recentBuffer.map { it.copy() }
-        val estEndMs = (positionMs + 2600L).coerceAtLeast(positionMs + 1200L)
-        recentBuffer.addLast(BufferedLine(clean, positionMs.coerceAtLeast(0L), estEndMs))
+        val estEndMs = cueTiming?.second ?: (positionMs + 2600L).coerceAtLeast(positionMs + 1200L)
+        val lineStart = cueTiming?.first ?: positionMs.coerceAtLeast(0L)
+        recentBuffer.addLast(BufferedLine(clean, lineStart, estEndMs, exact = cueTiming != null))
         while (recentBuffer.size > MAX_BUFFER_LINES) {
             recentBuffer.removeFirst()
         }
@@ -248,8 +262,11 @@ class AutoMineController(
                         val expandEnabled = PrefManager.getVal<Boolean>(PrefName.ImmersionAutoContextExpand)
                         val isShort = expandEnabled && isTooShortForContext(clean, contentTokens.size)
                         val attachedPrior = if (isShort) selectPriorLines(priorSnapshot, clean, positionMs) else emptyList()
-                        val lineStartMs = (positionMs - 300L).coerceAtLeast(0L)
-                        val lineEndMs = estEndMs
+                        val (lineStartMs, lineEndMs) = if (cueTiming != null) {
+                            padClip(cueTiming.first, cueTiming.second)
+                        } else {
+                            (positionMs - 300L).coerceAtLeast(0L) to estEndMs
+                        }
 
                         if (isShort && attachedPrior.isEmpty()) {
                             // No recent prior line available — wait briefly to include the next line from the buffer.
@@ -281,9 +298,8 @@ class AutoMineController(
                         } else {
                             val priorText = attachedPrior.joinToString(" ") { it.text }
                             val richSentence = buildContextSentence(priorText, clean, "")
-                            val combinedStart = attachedPrior.firstOrNull()?.startMs?.let {
-                                (it - 300L).coerceAtLeast(0L)
-                            } ?: lineStartMs
+                            val combinedStart = attachedPrior.firstOrNull()?.let { priorLineClipStart(it) }
+                                ?.coerceAtMost(lineStartMs) ?: lineStartMs
                             finalizeMineBatch(
                                 contextSentence = richSentence,
                                 audioStartMs = combinedStart,
@@ -365,6 +381,14 @@ class AutoMineController(
         return trimmed.endsWith("けど") || trimmed.endsWith("から") || trimmed.endsWith("のに")
     }
 
+    /** Lead-in and tail around a line's own times, so the first and last syllables are not clipped. */
+    private fun padClip(startMs: Long, endMs: Long): Pair<Long, Long> =
+        (startMs - CLIP_PAD_MS).coerceAtLeast(0L) to (endMs + CLIP_PAD_MS)
+
+    /** Where the clip starts when it begins with an earlier line: a seen-at time lags the real start more. */
+    private fun priorLineClipStart(line: BufferedLine): Long =
+        (line.startMs - if (line.exact) CLIP_PAD_MS else 700L).coerceAtLeast(0L)
+
     private fun selectPriorLines(
         priorLines: List<BufferedLine>,
         currentSentence: String,
@@ -413,6 +437,7 @@ class AutoMineController(
 
     companion object {
         private const val COOLDOWN_MS = 2500L
+        private const val CLIP_PAD_MS = 250L
         private const val MAX_BUFFER_LINES = 10
         private const val NEXT_LINE_PEEK_MS = 2400L
         private const val MAX_CONTEXT_LOOKBACK_MS = 35_000L

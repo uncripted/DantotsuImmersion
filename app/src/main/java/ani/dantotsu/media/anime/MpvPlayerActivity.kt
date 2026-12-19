@@ -2118,6 +2118,7 @@ class MpvPlayerActivity : AppCompatActivity() {
 
     private fun extractSentenceAudioClip(startMs: Long, endMs: Long): String? {
         if (!playerManager.isInitialized) return null
+        Logger.log("Sentence audio: clip $startMs-$endMs ms")
         // First cut the clip from what mpv already buffered: instant, and no second download that can
         // fail on HLS keys, TLS or cookies.
         val dump = java.io.File(cacheDir, "sentence_dump_${java.lang.System.currentTimeMillis()}.mkv")
@@ -2289,6 +2290,7 @@ class MpvPlayerActivity : AppCompatActivity() {
                     autoMineController.onSubtitleLine(
                         sentence = text,
                         positionMs = playerManager.mpvView.currentPosition.value,
+                        cueTiming = if (text.isNotBlank()) playerManager.mpvView.currentSubtitleTiming() else null,
                         sourceTitle = buildCurrentMediaSourceLabel(),
                         captureFrame = ::captureCurrentVideoFrame,
                     )
@@ -2356,7 +2358,11 @@ class MpvPlayerActivity : AppCompatActivity() {
                         frame.recycle()
                     }
                 } else null
-                val expanded = autoMineController.expandContextForManualMine(sentence, posMs)
+                val expanded = autoMineController.expandContextForManualMine(
+                    sentence,
+                    posMs,
+                    if (playerManager.isInitialized) playerManager.mpvView.currentSubtitleTiming() else null,
+                )
                 val sentenceOffsetShift = if (expanded.wasExpanded && expanded.sentence.endsWith(sentence)) {
                     expanded.sentence.length - sentence.length
                 } else 0

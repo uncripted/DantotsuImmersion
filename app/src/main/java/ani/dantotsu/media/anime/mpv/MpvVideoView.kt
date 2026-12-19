@@ -984,6 +984,20 @@ class MpvVideoView @JvmOverloads constructor(
     }
 
     /**
+     * Start and end of the subtitle line on screen, from the subtitle file itself (with the subtitle
+     * delay applied), or null when no line is shown. Exact, unlike the time a line was first seen.
+     */
+    fun currentSubtitleTiming(): Pair<Long, Long>? {
+        if (!isInitialized || isShutdown.get()) return null
+        val m = mpv ?: return null
+        return runCatching {
+            val start = m.getPropertyDouble("sub-start") ?: return null
+            val end = m.getPropertyDouble("sub-end") ?: return null
+            if (end <= start) null else (start * 1000.0).toLong().coerceAtLeast(0L) to (end * 1000.0).toLong()
+        }.getOrNull()
+    }
+
+    /**
      * Writes the already-downloaded stream data between [startMs] and [endMs] from mpv's demuxer cache
      * to [outputPath] (container from its extension, e.g. .mkv). No network request is made, so it
      * works for encrypted HLS and sources that need cookies. Blocks; call off the main thread.

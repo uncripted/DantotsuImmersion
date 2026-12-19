@@ -157,6 +157,7 @@ object HlsClipDownloader {
         val out = File(outDir, "hls_clip_${System.currentTimeMillis()}.$ext")
         out.outputStream().use { stream -> parts.forEach { stream.write(it) } }
         val offsetMs = ((startSec - needed.first().startSec).coerceAtLeast(0.0) * 1000).toLong()
+        Logger.log("HlsClipDownloader: ${needed.size} segment(s) from ${needed.first().startSec}s, clip offset $offsetMs ms, .$ext")
         return Clip(out, offsetMs)
     }
 
