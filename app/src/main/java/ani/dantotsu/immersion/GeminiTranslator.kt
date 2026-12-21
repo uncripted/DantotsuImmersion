@@ -28,7 +28,12 @@ import uy.kohesive.injekt.api.get
 object GeminiTranslator {
     const val MODEL_FLASH = "gemini-3.8-flash"
     const val MODEL_FLASH_LITE = "gemini-3.5-flash-lite"
+    private const val MAX_TRANSLATION_CACHE = 64
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val translationCache = object : LinkedHashMap<Pair<String, String>, String>(MAX_TRANSLATION_CACHE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, String>, String>?): Boolean =
+            size > MAX_TRANSLATION_CACHE
+    }
 
     fun configuredModel(): String =
         PrefManager.getVal<String>(PrefName.ImmersionGeminiModel).trim().ifEmpty { MODEL_FLASH_LITE }
@@ -181,15 +186,28 @@ object GeminiTranslator {
         }
     }
 
-    fun translateSentence(sentence: String, focusWord: String? = null): String? {
+    fun translateSentence(
+        sentence: String,
+        focusWord: String? = null,
+        forceRefresh: Boolean = false,
+    ): String? {
         val apiKey = PrefManager.getVal<String>(PrefName.ImmersionGeminiApiKey).trim()
-        if (apiKey.isBlank() || sentence.isBlank()) return null
+        val normalizedSentence = sentence.trim()
+        if (apiKey.isBlank() || normalizedSentence.isBlank()) return null
+
+        val model = configuredModel()
+        val cacheKey = model to normalizedSentence
+        if (!forceRefresh) {
+            synchronized(translationCache) {
+                translationCache[cacheKey]?.let { return it }
+            }
+        }
 
         val prompt = buildString {
             append("Translate the following Japanese anime/manga dialogue naturally into English. ")
             append("Reply with ONLY the English translation, no notes or quotes.\n")
             if (!focusWord.isNullOrBlank()) append("Highlighted word: $focusWord\n")
-            append("Sentence: $sentence")
+            append("Sentence: $normalizedSentence")
         }
 
         val payload = buildJsonObject {
@@ -202,7 +220,6 @@ object GeminiTranslator {
             })
         }.toString()
 
-        val model = configuredModel()
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
         return try {
             val client = Injekt.get<NetworkHelper>().client
@@ -217,12 +234,18 @@ object GeminiTranslator {
                 }
                 val body = resp.body.string()
                 val root = Mapper.json.parseToJsonElement(body).jsonObject
-                root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
+                val translated = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
                     ?.get("content")?.jsonObject
                     ?.get("parts")?.jsonArray?.firstOrNull()?.jsonObject
                     ?.get("text")?.jsonPrimitive?.contentOrNull
                     ?.trim()
                     ?.takeIf { it.isNotBlank() }
+                if (translated != null) {
+                    synchronized(translationCache) {
+                        translationCache[cacheKey] = translated
+                    }
+                }
+                translated
             }
         } catch (e: Exception) {
             Logger.log("GeminiTranslator: translation failed: ${e.message}")

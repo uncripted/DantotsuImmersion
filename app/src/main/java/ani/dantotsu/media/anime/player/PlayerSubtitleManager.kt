@@ -47,6 +47,12 @@ import java.net.URI
 import java.net.URLDecoder
 import java.util.Locale
 
+data class SubtitleCue(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+)
+
 class PlayerSubtitleManager(
     private val activity: AppCompatActivity,
     private val playerView: DantotsuPlayerView,
@@ -55,10 +61,13 @@ class PlayerSubtitleManager(
     private val getMpv: () -> MpvVideoView?
 ) {
 
-    var subtitleDelayMs: Long = 0L
+    var subtitleDelayMs: Long = PrefManager.getVal<Int>(PrefName.MpvSubDelay).toLong()
         private set
-    var audioDelayMs: Long = 0L
+    var audioDelayMs: Long = PrefManager.getVal<Int>(PrefName.MpvAudioDelay).toLong()
         private set
+
+    fun effectiveSubtitleDelayMs(): Long = getMpv()?.getSubtitleDelayMs() ?: subtitleDelayMs
+    fun effectiveAudioDelayMs(): Long = getMpv()?.getAudioDelayMs() ?: audioDelayMs
 
     var activeSubtitleDisplayName: String? = null
         private set
@@ -71,6 +80,10 @@ class PlayerSubtitleManager(
     private var currentActiveSubLang: String = ""
     private var currentActiveSubMimeType: String = MIME_SRT
     private var serverSubJob: Job? = null
+
+    @Volatile private var parsedCues: List<SubtitleCue> = emptyList()
+    @Volatile private var parsedCuesSourcePath: String? = null
+    @Volatile private var parsedCuesSourceUrl: String? = null
 
     @Volatile var pendingSubtitleLabel: String? = null
     @Volatile var pendingSubtitleUrl: String? = null
@@ -94,6 +107,7 @@ class PlayerSubtitleManager(
             currentActiveSubRawContent = null
             activeSubtitleDisplayName = null
             activeSubtitleId = null
+            clearParsedCues()
             serverSubJob?.cancel()
             return
         }
@@ -151,6 +165,7 @@ class PlayerSubtitleManager(
                             file.writeText(content)
                             currentActiveSubFile = file
                             currentActiveSubRawContent = content
+                            updateParsedCues(content, formatStr, file.absolutePath, resolvedUrl)
                         }
                     }
                 }
@@ -256,6 +271,13 @@ class PlayerSubtitleManager(
         const val MIME_SRT = "application/x-subrip"
 
         private val LOOPBACK = setOf("127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0")
+        private const val CUE_SEARCH_MARGIN_MS = 4_000L
+        private val SUB_TAG_REGEX = Regex("""\{[^}]*}|<[^>]+>""")
+        private val ASS_DRAWING_REGEX = Regex("""\{\\[^}]*p[1-9]""")
+        private val ASS_TIME_REGEX = Regex("""(\d+):(\d{2}):(\d{2})[.,](\d{1,3})""")
+        private val SRT_VTT_TIMING_REGEX = Regex(
+            """(\d{1,2}:)?(\d{1,2}):(\d{2})[.,](\d{1,3})\s*-->\s*(\d{1,2}:)?(\d{1,2}):(\d{2})[.,](\d{1,3})"""
+        )
         private fun String.isHttp() = startsWith("http://", true) || startsWith("https://", true)
 
         private fun decodeParam(raw: String): String? {
@@ -425,6 +447,7 @@ class PlayerSubtitleManager(
         currentActiveSubRawContent = null
         activeSubtitleDisplayName = null
         activeSubtitleId = null
+        clearParsedCues()
         clearPendingSelection()
         serverSubJob?.cancel()
         if (mediaId != null) {
@@ -759,6 +782,7 @@ class PlayerSubtitleManager(
             MIME_TTML -> "TTML"
             else -> "SRT"
         }
+        updateParsedCues(currentActiveSubRawContent, currentActiveSubFormat, file.absolutePath)
         currentActiveSubLang = lang
         currentActiveSubMimeType = mimeType
         activeSubtitleDisplayName = "$displayName ($provider)"
@@ -872,6 +896,7 @@ class PlayerSubtitleManager(
             currentActiveSubFile = cacheFile
             currentActiveSubRawContent = rawText
             currentActiveSubFormat = ext.uppercase(Locale.ROOT)
+            updateParsedCues(rawText, currentActiveSubFormat, cacheFile.absolutePath)
             currentActiveSubLang = "und"
             currentActiveSubMimeType = finalMimeType
             activeSubtitleDisplayName = "[Local] $fileName"
@@ -1006,9 +1031,257 @@ class PlayerSubtitleManager(
         }
     }
 
+    /**
+     * Resolves exact `(startMs, endMs)` in the video timeline for [sentence] around [positionMs]
+     * from the active parsed SRT/ASS/VTT file (applying live `sub-delay` and `sub-speed`), or null
+     * when no matching external subtitle file is active (e.g. embedded tracks).
+     */
+    fun findCueTiming(sentence: String, positionMs: Long): Pair<Long, Long>? {
+        if (!hasMatchingParsedCues()) return null
+        val cues = parsedCues
+        val targetNorm = normalizeCueText(sentence)
+        val targetCompact = compactCueText(sentence)
+        if (targetCompact.isEmpty()) return null
+
+        val subDelayMs = effectiveSubtitleDelayMs()
+        val subSpeed = getMpv()?.getSubtitleSpeed() ?: 1.0
+        val rawPosMs = kotlin.math.round((positionMs - subDelayMs) / subSpeed).toLong()
+
+        val nearby = cues.filter { rawPosMs in (it.startMs - CUE_SEARCH_MARGIN_MS)..(it.endMs + CUE_SEARCH_MARGIN_MS) }
+        if (nearby.isEmpty()) return null
+
+        val exactMatch = pickClosestCue(
+            nearby.filter { normalizeCueText(it.text) == targetNorm || compactCueText(it.text) == targetCompact },
+            rawPosMs,
+        )
+        if (exactMatch != null) return toVideoTimeline(exactMatch.startMs, exactMatch.endMs, subDelayMs, subSpeed)
+
+        // Multi-line simultaneous cues: MPV joins overlapping cues with newlines in sub-text.
+        val subLines = sentence.lines().map { compactCueText(it) }.filter { it.isNotEmpty() }
+        if (subLines.size > 1) {
+            val activeLines = nearby.filter { cue ->
+                val c = compactCueText(cue.text)
+                c.isNotEmpty() && subLines.any { it == c }
+            }
+            if (activeLines.isNotEmpty()) {
+                val minStart = activeLines.minOf { it.startMs }
+                val maxEnd = activeLines.maxOf { it.endMs }
+                return toVideoTimeline(minStart, maxEnd, subDelayMs, subSpeed)
+            }
+        }
+
+        // Fallback for cues whose ASS formatting caused minor text differences from MPV's sub-text.
+        val activeAtPos = nearby.filter { rawPosMs in (it.startMs - 500L)..(it.endMs + 500L) }
+        val fuzzyMatch = pickClosestCue(
+            activeAtPos.filter { cue ->
+                val c = compactCueText(cue.text)
+                c.isNotEmpty() && (c.contains(targetCompact) || targetCompact.contains(c))
+            },
+            rawPosMs,
+        ) ?: return null
+        return toVideoTimeline(fuzzyMatch.startMs, fuzzyMatch.endMs, subDelayMs, subSpeed)
+    }
+
+    /**
+     * Returns up to [maxLines] preceding cues from the active parsed subtitle file within
+     * [maxLookbackMs] before [beforeVideoMs], converted to the video timeline with `sub-delay`.
+     */
+    fun getPriorCues(
+        beforeVideoMs: Long,
+        currentSentence: String,
+        maxLines: Int,
+        maxLookbackMs: Long,
+    ): List<SubtitleCue> {
+        if (!hasMatchingParsedCues() || maxLines <= 0) return emptyList()
+        val subDelayMs = effectiveSubtitleDelayMs()
+        val subSpeed = getMpv()?.getSubtitleSpeed() ?: 1.0
+        val currentCompact = compactCueText(currentSentence)
+        val minStartMs = (beforeVideoMs - maxLookbackMs).coerceAtLeast(0L)
+
+        val result = ArrayList<SubtitleCue>()
+        for (cue in parsedCues) {
+            val (videoStart, videoEnd) = toVideoTimeline(cue.startMs, cue.endMs, subDelayMs, subSpeed) ?: continue
+            if (videoStart > beforeVideoMs) break
+            if (videoStart < minStartMs) continue
+            if (videoStart == beforeVideoMs && compactCueText(cue.text) == currentCompact) continue
+            if (videoEnd > beforeVideoMs + 500L && compactCueText(cue.text) == currentCompact) continue
+            result.add(SubtitleCue(videoStart, videoEnd, cue.text))
+        }
+        return result.takeLast(maxLines)
+    }
+
+    private fun toVideoTimeline(
+        rawStartMs: Long,
+        rawEndMs: Long,
+        subDelayMs: Long,
+        subSpeed: Double,
+    ): Pair<Long, Long>? {
+        val start = kotlin.math.round(rawStartMs * subSpeed).toLong() + subDelayMs
+        val end = kotlin.math.round(rawEndMs * subSpeed).toLong() + subDelayMs
+        val clampedStart = start.coerceAtLeast(0L)
+        return if (end <= clampedStart) null else clampedStart to end
+    }
+
+    private fun pickClosestCue(candidates: List<SubtitleCue>, rawPosMs: Long): SubtitleCue? {
+        if (candidates.isEmpty()) return null
+        return candidates.minByOrNull { cue ->
+            when {
+                rawPosMs in cue.startMs..cue.endMs -> 0L
+                rawPosMs < cue.startMs -> cue.startMs - rawPosMs
+                else -> rawPosMs - cue.endMs
+            }
+        }
+    }
+
+    private fun hasMatchingParsedCues(): Boolean {
+        if (parsedCues.isEmpty()) return false
+        val liveTrack = getMpv()?.currentSubtitleTrack?.value
+        if (liveTrack != null && !liveTrack.isExternal) return false
+        val trackPath = liveTrack?.externalFilename
+        val expectedPath = parsedCuesSourcePath
+        if (expectedPath != null && !trackPath.isNullOrBlank()) {
+            val matchesFile = trackPath == expectedPath || trackPath.endsWith(File(expectedPath).name)
+            val matchesUrl = parsedCuesSourceUrl != null && trackPath == parsedCuesSourceUrl
+            if (!matchesFile && !matchesUrl) return false
+        }
+        return true
+    }
+
+    private fun clearParsedCues() {
+        parsedCues = emptyList()
+        parsedCuesSourcePath = null
+        parsedCuesSourceUrl = null
+    }
+
+    private fun updateParsedCues(
+        content: String?,
+        format: String,
+        sourcePath: String?,
+        sourceUrl: String? = null,
+    ) {
+        if (content.isNullOrBlank()) {
+            clearParsedCues()
+            return
+        }
+        parsedCues = runCatching { parseSubtitleCues(content, format) }.getOrDefault(emptyList())
+        parsedCuesSourcePath = sourcePath
+        parsedCuesSourceUrl = sourceUrl
+    }
+
+    private fun parseSubtitleCues(content: String, format: String): List<SubtitleCue> {
+        val normalized = content.removePrefix("\uFEFF").replace("\r\n", "\n").replace("\r", "\n")
+        val lines = normalized.split("\n")
+        val detected = when {
+            format.equals("ASS", ignoreCase = true) || format.equals("SSA", ignoreCase = true) -> "ASS"
+            normalized.contains("[Events]") && normalized.contains("Dialogue:") -> "ASS"
+            else -> "SRT"
+        }
+        val cues = if (detected == "ASS") parseAssCues(lines) else parseSrtVttCues(lines)
+        return cues.sortedWith(compareBy<SubtitleCue> { it.startMs }.thenBy { it.endMs })
+    }
+
+    private fun parseAssCues(lines: List<String>): List<SubtitleCue> {
+        val cues = mutableListOf<SubtitleCue>()
+        var inEvents = false
+        var startIdx = 1
+        var endIdx = 2
+        var textIdx = 9
+        for (raw in lines) {
+            val line = raw.trim()
+            if (line.startsWith("[") && line.endsWith("]")) {
+                inEvents = line.equals("[Events]", ignoreCase = true)
+                continue
+            }
+            if (inEvents && line.startsWith("Format:", ignoreCase = true)) {
+                val cols = line.substringAfter(':').split(',').map { it.trim().lowercase(Locale.ROOT) }
+                cols.indexOf("start").takeIf { it >= 0 }?.let { startIdx = it }
+                cols.indexOf("end").takeIf { it >= 0 }?.let { endIdx = it }
+                cols.indexOf("text").takeIf { it >= 0 }?.let { textIdx = it }
+                continue
+            }
+            if (!line.startsWith("Dialogue:", ignoreCase = true)) continue
+            val payload = line.substringAfter(':').trimStart()
+            val parts = payload.split(',', limit = textIdx + 1)
+            if (parts.size <= textIdx) continue
+            val startMs = parseAssTimestampMs(parts[startIdx].trim()) ?: continue
+            val endMs = parseAssTimestampMs(parts[endIdx].trim()) ?: continue
+            if (endMs <= startMs) continue
+            val rawText = parts[textIdx]
+            if (ASS_DRAWING_REGEX.containsMatchIn(rawText)) continue
+            val cleaned = rawText
+                .replace(SUB_TAG_REGEX, "")
+                .replace("\\N", "\n")
+                .replace("\\n", "\n")
+                .replace("\\h", " ")
+                .trim()
+            if (cleaned.isNotEmpty()) {
+                cues.add(SubtitleCue(startMs, endMs, cleaned))
+            }
+        }
+        return cues
+    }
+
+    private fun parseSrtVttCues(lines: List<String>): List<SubtitleCue> {
+        val cues = mutableListOf<SubtitleCue>()
+        var i = 0
+        while (i < lines.size) {
+            val match = SRT_VTT_TIMING_REGEX.find(lines[i])
+            if (match == null) {
+                i++
+                continue
+            }
+            val startMs = parseSrtVttTimestampMs(
+                match.groupValues[1], match.groupValues[2], match.groupValues[3], match.groupValues[4]
+            )
+            val endMs = parseSrtVttTimestampMs(
+                match.groupValues[5], match.groupValues[6], match.groupValues[7], match.groupValues[8]
+            )
+            i++
+            val textLines = mutableListOf<String>()
+            while (i < lines.size && lines[i].isNotBlank() && !SRT_VTT_TIMING_REGEX.containsMatchIn(lines[i])) {
+                val cleaned = lines[i].replace(SUB_TAG_REGEX, "").trim()
+                if (cleaned.isNotEmpty()) textLines.add(cleaned)
+                i++
+            }
+            val text = textLines.joinToString("\n").trim()
+            if (endMs > startMs && text.isNotEmpty()) {
+                cues.add(SubtitleCue(startMs, endMs, text))
+            }
+        }
+        return cues
+    }
+
+    private fun parseAssTimestampMs(raw: String): Long? {
+        val match = ASS_TIME_REGEX.matchEntire(raw) ?: return null
+        val h = match.groupValues[1].toLongOrNull() ?: return null
+        val m = match.groupValues[2].toLongOrNull() ?: return null
+        val s = match.groupValues[3].toLongOrNull() ?: return null
+        val frac = match.groupValues[4].padEnd(3, '0').take(3).toLongOrNull() ?: return null
+        return ((h * 3600L) + (m * 60L) + s) * 1000L + frac
+    }
+
+    private fun parseSrtVttTimestampMs(hStr: String, mStr: String, sStr: String, fracStr: String): Long {
+        val h = hStr.removeSuffix(":").toLongOrNull() ?: 0L
+        val m = mStr.toLongOrNull() ?: 0L
+        val s = sStr.toLongOrNull() ?: 0L
+        val ms = fracStr.padEnd(3, '0').take(3).toLongOrNull() ?: 0L
+        return ((h * 3600L) + (m * 60L) + s) * 1000L + ms
+    }
+
+    private fun normalizeCueText(text: String): String =
+        text.replace(SUB_TAG_REGEX, "")
+            .replace("\r", "")
+            .replace("\n", " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+    private fun compactCueText(text: String): String =
+        normalizeCueText(text).replace(Regex("""[\s\u200B\uFEFF]+"""), "")
+
     fun release() {
         serverSubJob?.cancel()
         serverSubJob = null
+        clearParsedCues()
         loadedFontNames.clear()
     }
 }

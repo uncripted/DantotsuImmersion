@@ -37,6 +37,7 @@ class AutoMineController(
     private val context: Context,
     private val scope: CoroutineScope,
     private val extractAudio: ((startMs: Long, endMs: Long) -> String?)? = null,
+    private val resolvePriorCues: ((beforeMs: Long, currentSentence: String, maxLines: Int, maxLookbackMs: Long) -> List<Triple<String, Long, Long>>)? = null,
 ) {
     private data class BufferedLine(
         val text: String,
@@ -102,7 +103,8 @@ class AutoMineController(
                 .count { it.isWord && isAnnotatableContentWord(it.text) }
         }.getOrDefault(countJapaneseChars(clean) / 3)
 
-        val priorSnapshot = recentBuffer.filter { it.text != clean && it.startMs <= estStartMs }
+        val anchorStartMs = cueTiming?.first ?: buffered?.startMs ?: estStartMs
+        val priorSnapshot = buildPriorSnapshot(clean, anchorStartMs, recentBuffer.toList())
         if (!isTooShortForContext(clean, tokens) || priorSnapshot.isEmpty()) {
             return ExpandedSentenceContext(
                 sentence = clean,
@@ -114,7 +116,7 @@ class AutoMineController(
             )
         }
 
-        val attached = selectPriorLines(priorSnapshot, clean, estStartMs)
+        val attached = selectPriorLines(priorSnapshot, clean, anchorStartMs)
         if (attached.isEmpty()) {
             return ExpandedSentenceContext(
                 sentence = clean,
@@ -175,7 +177,12 @@ class AutoMineController(
                 clean,
             )
             val audioStart = pending.priorLines.firstOrNull()?.let { priorLineClipStart(it) } ?: pending.startMs
-            val audioEnd = (positionMs + 2600L).coerceAtLeast(pending.endMs)
+            val nextEndMs = if (cueTiming != null) {
+                padClip(cueTiming.first, cueTiming.second).second
+            } else {
+                positionMs + 2600L
+            }
+            val audioEnd = nextEndMs.coerceAtLeast(pending.endMs)
             scope.launch(Dispatchers.IO) {
                 finalizeMineBatch(
                     contextSentence = combined,
@@ -189,9 +196,10 @@ class AutoMineController(
         }
 
         // Snapshot prior lines BEFORE pushing current line into the buffer.
-        val priorSnapshot = recentBuffer.map { it.copy() }
+        val bufferSnapshot = recentBuffer.map { it.copy() }
         val estEndMs = cueTiming?.second ?: (positionMs + 2600L).coerceAtLeast(positionMs + 1200L)
         val lineStart = cueTiming?.first ?: positionMs.coerceAtLeast(0L)
+        val priorSnapshot = buildPriorSnapshot(clean, lineStart, bufferSnapshot)
         recentBuffer.addLast(BufferedLine(clean, lineStart, estEndMs, exact = cueTiming != null))
         while (recentBuffer.size > MAX_BUFFER_LINES) {
             recentBuffer.removeFirst()
@@ -209,13 +217,22 @@ class AutoMineController(
                 val store = AnkiKnownWordsStore.getInstance(context)
                 val maxUnknowns = PrefManager.getVal<Int>(PrefName.ImmersionAutoMineMaxUnknowns).coerceIn(1, 5)
                 val maxFreqRank = PrefManager.getVal<Int>(PrefName.ImmersionAutoMineMaxFreq).coerceAtLeast(0)
+                val includeKatakana = PrefManager.getVal<Boolean>(PrefName.ImmersionAutoMineIncludeKatakana)
+                val includeHiragana = PrefManager.getVal<Boolean>(PrefName.ImmersionAutoMineIncludeHiragana)
 
-                val contentTokens = JapaneseLookupEngine.tokenize(context, clean)
-                    .filter { it.isWord && isAnnotatableContentWord(it.text) }
-                if (contentTokens.isEmpty()) return@launch
+                val allTokens = JapaneseLookupEngine.tokenize(context, clean)
+                val allContentCount = allTokens.count { it.isWord && isAnnotatableContentWord(it.text) }
+                val mineableTokens = allTokens.filter {
+                    it.isWord && isAnnotatableContentWord(
+                        it.text,
+                        includeKatakana = includeKatakana,
+                        includeHiragana = includeHiragana,
+                    )
+                }
+                if (mineableTokens.isEmpty()) return@launch
 
-                val famMap = store.resolveFamiliarityWithLemmas(contentTokens.map { it.text })
-                val unknownTokens = contentTokens
+                val famMap = store.resolveFamiliarityWithLemmas(mineableTokens.map { it.text })
+                val unknownTokens = mineableTokens
                     .filter { (famMap[it.text] ?: WordFamiliarity.UNKNOWN) == WordFamiliarity.UNKNOWN }
                     .distinctBy { it.text }
 
@@ -260,8 +277,8 @@ class AutoMineController(
                         } else null
 
                         val expandEnabled = PrefManager.getVal<Boolean>(PrefName.ImmersionAutoContextExpand)
-                        val isShort = expandEnabled && isTooShortForContext(clean, contentTokens.size)
-                        val attachedPrior = if (isShort) selectPriorLines(priorSnapshot, clean, positionMs) else emptyList()
+                        val isShort = expandEnabled && isTooShortForContext(clean, allContentCount)
+                        val attachedPrior = if (isShort) selectPriorLines(priorSnapshot, clean, lineStart) else emptyList()
                         val (lineStartMs, lineEndMs) = if (cueTiming != null) {
                             padClip(cueTiming.first, cueTiming.second)
                         } else {
@@ -388,6 +405,28 @@ class AutoMineController(
     /** Where the clip starts when it begins with an earlier line: a seen-at time lags the real start more. */
     private fun priorLineClipStart(line: BufferedLine): Long =
         (line.startMs - if (line.exact) CLIP_PAD_MS else 700L).coerceAtLeast(0L)
+
+    /**
+     * Prefers exact cues parsed from the active subtitle file when available (accurate even right
+     * after seeking or changing sub-delay), falling back to the live ring buffer.
+     */
+    private fun buildPriorSnapshot(
+        currentSentence: String,
+        anchorStartMs: Long,
+        bufferedFallback: List<BufferedLine>,
+    ): List<BufferedLine> {
+        val maxLines = PrefManager.getVal<Int>(PrefName.ImmersionContextMaxLines).coerceIn(1, 6)
+        val maxLookbackMs = PrefManager.getVal<Int>(PrefName.ImmersionContextMaxLookbackSec).coerceIn(10, 90) * 1000L
+        val parsed = runCatching {
+            resolvePriorCues?.invoke(anchorStartMs, currentSentence, maxLines, maxLookbackMs)
+        }.getOrNull().orEmpty()
+        if (parsed.isNotEmpty()) {
+            return parsed.map { (text, startMs, endMs) ->
+                BufferedLine(text = text, startMs = startMs, endMs = endMs, exact = true)
+            }
+        }
+        return bufferedFallback.filter { it.text != currentSentence && it.startMs <= anchorStartMs }
+    }
 
     private fun selectPriorLines(
         priorLines: List<BufferedLine>,

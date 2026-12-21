@@ -177,12 +177,23 @@ private fun buildAnnotatedSubtitle(
     }
 }
 
-internal fun isAnnotatableContentWord(word: String): Boolean {
+internal fun isAnnotatableContentWord(
+    word: String,
+    includeKatakana: Boolean = true,
+    includeHiragana: Boolean = true,
+): Boolean {
     if (JapaneseLookupEngine.isNoiseOrFillerWord(word)) return false
-    // Kanji words (any length) or multi-character katakana/hiragana lexical words.
-    val hasKanji = word.any { it in '\u4E00'..'\u9FFF' || it in '\u3400'..'\u4DBF' }
-    if (hasKanji) return true
-    val isKatakanaWord = word.length >= 2 && word.all { it in '\u30A0'..'\u30FF' || it == 'ー' }
-    if (isKatakanaWord) return true
-    return word.length >= 3 && word.any { it in '\u3040'..'\u309F' }
+    // Kanji words (any length) stay active regardless of kana-only filters.
+    if (JapaneseLookupEngine.hasKanji(word)) return true
+    if (JapaneseLookupEngine.isKatakanaOnly(word)) {
+        return includeKatakana && word.length >= 2
+    }
+    if (JapaneseLookupEngine.isHiraganaOnly(word)) {
+        return includeHiragana && word.length >= 3
+    }
+    // Non-kanji mixed-script tokens (e.g. mixed kana) respect both kana filters.
+    if (word.length >= 3 && word.any { JapaneseLookupEngine.isHiragana(it) }) {
+        return includeHiragana && (!word.any { JapaneseLookupEngine.isKatakana(it) } || includeKatakana)
+    }
+    return false
 }

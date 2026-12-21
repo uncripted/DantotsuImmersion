@@ -12,6 +12,7 @@ import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.util.Logger
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
+import com.arthenica.ffmpegkit.FFprobeKit
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
 import java.io.FileOutputStream
@@ -57,11 +58,18 @@ enum class AnkiExportOutcome {
 object AnkiDroidExporter {
     const val ANKI_PERMISSION = "com.ichi2.anki.permission.READ_WRITE_DATABASE"
     private const val ANKI_PERMISSION_REQUEST_CODE = 9142
+    private const val LOCAL_OUTPUT_SEEK_MAX_SEC = 20.0
+    private const val HYBRID_SEEK_LEAD_SEC = 5.0
+    private const val MAX_UPLOADED_MEDIA_CACHE = 128
     private const val ANKI_AUTHORITY = "com.ichi2.anki.flashcards"
     private val NOTES_URI = Uri.parse("content://$ANKI_AUTHORITY/notes")
     private val DECKS_URI = Uri.parse("content://$ANKI_AUTHORITY/decks")
     private val MODELS_URI = Uri.parse("content://$ANKI_AUTHORITY/models")
     private val MEDIA_URI = Uri.parse("content://$ANKI_AUTHORITY/media")
+    private val uploadedMediaCache = object : LinkedHashMap<String, String>(MAX_UPLOADED_MEDIA_CACHE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+            size > MAX_UPLOADED_MEDIA_CACHE
+    }
 
     /**
      * Checks whether the AnkiDroid database permission is granted; if not (e.g. on real AnkiDroid
@@ -94,6 +102,32 @@ object AnkiDroidExporter {
             Logger.log("AnkiDroidExporter: failed to save screenshot: ${e.message}")
             null
         }
+    }
+
+    /**
+     * Probes a local media file's container `start_time` and `duration` (ms) using FFprobe
+     * (falling back to MediaMetadataRetriever for duration). Used to trim keyframe pre-roll
+     * from mpv `dump-cache` outputs.
+     */
+    fun probeMediaTiming(filePath: String): Pair<Long?, Long?> {
+        val info = runCatching { FFprobeKit.getMediaInformation(filePath).getMediaInformation() }.getOrNull()
+        val startMs = info?.getStartTime()?.toDoubleOrNull()?.let { (it * 1000.0).toLong() }
+        var durationMs = info?.getDuration()?.toDoubleOrNull()?.let { (it * 1000.0).toLong() }
+        if (durationMs == null || durationMs <= 0L) {
+            val retriever = android.media.MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(filePath)
+                durationMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            } catch (_: Exception) {
+                // Ignore; caller falls back gracefully.
+            } finally {
+                try {
+                    retriever.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return startMs to durationMs
     }
 
     /**
@@ -208,12 +242,32 @@ object AnkiDroidExporter {
             add("-reconnect_delay_max")
             add("2")
         }
-        add("-ss")
-        add(String.format(Locale.ROOT, "%.3f", startSec))
+        // Seeking accuracy:
+        // - Short local clips (<= 20s, e.g. cache dumps or downloaded HLS ranges) or near-zero HTTP
+        //   offsets use output `-ss` AFTER `-i` for exact AAC/MP3 audio-frame cuts without video
+        //   keyframe snapping.
+        // - Deeper offsets use hybrid two-stage seeking: coarse input `-ss` 5s early for fast
+        //   random access + fine output `-ss` after `-i` for frame-exact cuts.
+        val directOutputSeek = (!isHttp && startSec <= LOCAL_OUTPUT_SEEK_MAX_SEC) ||
+            (isHttp && startSec <= HYBRID_SEEK_LEAD_SEC)
+        val inputSeekSec = if (directOutputSeek || startSec <= 0.0) 0.0 else (startSec - HYBRID_SEEK_LEAD_SEC).coerceAtLeast(0.0)
+        val outputSeekSec = if (startSec <= 0.0) 0.0 else (startSec - inputSeekSec).coerceAtLeast(0.0)
+
+        if (inputSeekSec > 0.0) {
+            add("-accurate_seek")
+            add("-ss")
+            add(String.format(Locale.ROOT, "%.3f", inputSeekSec))
+        }
         add("-i")
         add(url)
+        if (outputSeekSec > 0.0) {
+            add("-ss")
+            add(String.format(Locale.ROOT, "%.3f", outputSeekSec))
+        }
         add("-t")
         add(String.format(Locale.ROOT, "%.3f", durationSec))
+        add("-avoid_negative_ts")
+        add("make_zero")
         add("-vn")
         add("-sn")
         add("-map")
@@ -348,7 +402,7 @@ object AnkiDroidExporter {
             val ankiWordAudioName = card.audioFileName
                 ?: WordAudioFetcher.fetch(context, card.expression, card.reading)?.let { path ->
                     val file = File(path)
-                    uploadMediaToAnki(context, file).also { runCatching { file.delete() } }
+                    uploadMediaToAnki(context, file, reuseUpload = false).also { runCatching { file.delete() } }
                 }
             val cardWithMedia = card.copy(
                 sentenceAudioFileName = ankiAudioName,
@@ -391,8 +445,18 @@ object AnkiDroidExporter {
         }
     }
 
-    private fun uploadMediaToAnki(context: Context, file: File): String? {
+    private fun uploadMediaToAnki(
+        context: Context,
+        file: File,
+        reuseUpload: Boolean = true,
+    ): String? {
         if (!file.exists() || file.length() <= 0L) return null
+        val cacheKey = if (reuseUpload) "${file.absolutePath}|${file.length()}|${file.lastModified()}" else null
+        if (cacheKey != null) {
+            synchronized(uploadedMediaCache) {
+                uploadedMediaCache[cacheKey]?.let { return it }
+            }
+        }
         return try {
             val contentUri = FileProvider.getUriForFile(
                 context,
@@ -415,6 +479,10 @@ object AnkiDroidExporter {
             val storedName = uri?.lastPathSegment?.takeIf { it.isNotBlank() }
             if (storedName == null) {
                 Logger.log("AnkiDroidExporter: media upload returned null uri for ${file.name}")
+            } else if (cacheKey != null) {
+                synchronized(uploadedMediaCache) {
+                    uploadedMediaCache[cacheKey] = storedName
+                }
             }
             storedName
         } catch (e: Exception) {

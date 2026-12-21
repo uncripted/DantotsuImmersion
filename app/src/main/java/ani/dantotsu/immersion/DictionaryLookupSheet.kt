@@ -262,9 +262,10 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                             }
                             translating = true
                             val focus = if (endOffset > startOffset) sentence.substring(startOffset, endOffset.coerceAtMost(sentence.length)) else null
+                            val refresh = !translation.isNullOrBlank()
                             coroutineScope.launch {
                                 val result = withContext(Dispatchers.IO) {
-                                    runCatching { GeminiTranslator.translateSentence(sentence, focus) }.getOrNull()
+                                    runCatching { GeminiTranslator.translateSentence(sentence, focus, forceRefresh = refresh) }.getOrNull()
                                 }
                                 translating = false
                                 if (result.isNullOrBlank()) {
@@ -393,9 +394,10 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                                             val audioPath = if (audioEndMs > audioStartMs && audioStartMs >= 0L) {
                                                 runCatching { onExtractAudio?.invoke(audioStartMs, audioEndMs) }.getOrNull()
                                             } else null
-                                            val translation = if (GeminiTranslator.isConfigured()) {
-                                                GeminiTranslator.translateSentence(sentence, match.term)
-                                            } else null
+                                            val resolvedTranslation = translation?.takeIf { it.isNotBlank() }
+                                                ?: if (GeminiTranslator.isConfigured()) {
+                                                    GeminiTranslator.translateSentence(sentence, match.term)
+                                                } else null
                                             val outcome = AnkiDroidExporter.export(
                                                 context,
                                                 MinedCard(
@@ -404,7 +406,7 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                                                     meaning = match.glossaries.take(4).joinToString("; "),
                                                     styledGlossaryHtml = JidoujishoFormatter.toAnkiGlossaryHtml(match),
                                                     sentence = sentence,
-                                                    sentenceTranslation = translation,
+                                                    sentenceTranslation = resolvedTranslation,
                                                     sourceTitle = sourceTitle,
                                                     clipWindow = clipWindow,
                                                     screenshotPath = screenshotPath,
@@ -418,6 +420,9 @@ class DictionaryLookupSheet : ComposeBottomSheetFragment() {
                                             )
                                             withContext(Dispatchers.Main) {
                                                 miningKey = null
+                                                if (translation.isNullOrBlank() && !resolvedTranslation.isNullOrBlank()) {
+                                                    translation = resolvedTranslation
+                                                }
                                                 val msg = when (outcome) {
                                                     AnkiExportOutcome.ADDED_DIRECTLY -> getString(R.string.immersion_mined_ok)
                                                     AnkiExportOutcome.OPENED_ANKIDROID_INTENT -> getString(R.string.immersion_mined_ok)

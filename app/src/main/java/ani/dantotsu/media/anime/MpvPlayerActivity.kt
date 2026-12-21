@@ -891,7 +891,7 @@ class MpvPlayerActivity : AppCompatActivity() {
             "show_panel" -> when (data) {
                 "subtitle_settings", "subtitle_delay" -> subClick()
                 "audio_delay" -> showLuaDelayDialog("Audio Delay (ms)", PrefName.MpvAudioDelay) { ms ->
-                    mpv.setAudioDelaySeconds(ms / 1000.0)
+                    subtitleManager.setAudioDelay(ms.toLong())
                 }
                 "video_filters" -> startActivity(Intent(this, ani.dantotsu.settings.PlayerSettingsActivity::class.java))
             }
@@ -2115,33 +2115,138 @@ class MpvPlayerActivity : AppCompatActivity() {
     private val autoMineEnabledState = mutableStateOf(false)
     private val annotationsEnabledState = mutableStateOf(false)
     private val compactPopupState = mutableStateOf<CompactPopupState?>(null)
+    private val sentenceAudioCache = object : LinkedHashMap<String, String>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 32
+    }
+    private val sentenceAudioLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    @Volatile
+    private var cachedSubtitleScreenshot: Pair<String, String>? = null
+
+    /**
+     * Resolves exact `(startMs, endMs)` in the video timeline for the active subtitle line:
+     * 1. Parsed external/server subtitle cues (SRT/ASS/VTT in [subtitleManager]) with live `sub-delay`.
+     * 2. Fallback to MPV's `sub-start`/`sub-end` properties with live `sub-delay` (e.g. embedded tracks).
+     */
+    private fun resolveSubtitleCueTiming(sentence: String, positionMs: Long): Pair<Long, Long>? {
+        if (sentence.isBlank()) return null
+        subtitleManager.findCueTiming(sentence, positionMs)?.let { return it }
+        return if (playerManager.isInitialized) playerManager.mpvView.currentSubtitleTiming() else null
+    }
+
+    private fun resolveDumpTrimRange(
+        dumpPath: String,
+        audioStartMs: Long,
+        wantedDurationMs: Long,
+    ): Pair<Long, Long>? {
+        val (startTimeMs, durationMs) = AnkiDroidExporter.probeMediaTiming(dumpPath)
+        if (durationMs == null || durationMs <= 0L) return 0L to wantedDurationMs
+        // Cache didn't hold the full clip range yet; let caller fall back to direct/HLS extraction.
+        if (durationMs < wantedDurationMs - 500L) return null
+        // When dump preserved absolute stream PTS, cut directly from (audioStartMs - startTimeMs).
+        if (startTimeMs != null && startTimeMs > 500L && audioStartMs >= startTimeMs && (audioStartMs - startTimeMs) < 30_000L) {
+            val offset = audioStartMs - startTimeMs
+            return offset to (offset + wantedDurationMs)
+        }
+        // Matroska dump-cache normalizes PTS to 0 starting from the preceding video keyframe up to endMs.
+        val preRollMs = (durationMs - wantedDurationMs).coerceAtLeast(0L)
+        return preRollMs to (preRollMs + wantedDurationMs)
+    }
 
     private fun extractSentenceAudioClip(startMs: Long, endMs: Long): String? {
         if (!playerManager.isInitialized) return null
-        Logger.log("Sentence audio: clip $startMs-$endMs ms")
-        // First cut the clip from what mpv already buffered: instant, and no second download that can
-        // fail on HLS keys, TLS or cookies.
-        val dump = java.io.File(cacheDir, "sentence_dump_${java.lang.System.currentTimeMillis()}.mkv")
-        try {
-            if (playerManager.mpvView.dumpCacheRange(startMs, endMs, dump.absolutePath)) {
-                AnkiDroidExporter.extractSentenceAudio(
-                    context = this,
-                    mediaUrl = dump.absolutePath,
-                    headers = emptyMap(),
-                    startMs = 0L,
-                    endMs = endMs - startMs,
-                )?.let { return it }
+        val audioDelayMs = subtitleManager.effectiveAudioDelayMs()
+        val audioStartMs = (startMs - audioDelayMs).coerceAtLeast(0L)
+        val audioEndMs = (endMs - audioDelayMs).coerceAtLeast(audioStartMs + 500L)
+        val source = playerManager.mpvView.getAudioClipSource()
+        val mediaKey = source?.first
+            ?: playerManager.mpvView.getCurrentMediaPath()
+            ?: buildCurrentMediaSourceLabel().orEmpty()
+        val cacheKey = "$mediaKey|$audioStartMs|$audioEndMs"
+
+        synchronized(sentenceAudioCache) {
+            sentenceAudioCache[cacheKey]?.let { existing ->
+                val f = java.io.File(existing)
+                if (f.exists() && f.length() > 256L) return existing
+                sentenceAudioCache.remove(cacheKey)
             }
-        } finally {
-            dump.delete()
         }
-        val (url, headers) = playerManager.mpvView.getAudioClipSource() ?: return null
+
+        val keyLock = sentenceAudioLocks.computeIfAbsent(cacheKey) { Any() }
+        return synchronized(keyLock) {
+            synchronized(sentenceAudioCache) {
+                sentenceAudioCache[cacheKey]?.let { existing ->
+                    val f = java.io.File(existing)
+                    if (f.exists() && f.length() > 256L) return@synchronized existing
+                    sentenceAudioCache.remove(cacheKey)
+                }
+            }
+            val extracted = extractSentenceAudioClipUncached(source, startMs, endMs, audioDelayMs, audioStartMs, audioEndMs)
+            if (extracted != null) {
+                synchronized(sentenceAudioCache) {
+                    sentenceAudioCache[cacheKey] = extracted
+                }
+            }
+            extracted
+        }
+    }
+
+    private fun extractSentenceAudioClipUncached(
+        source: Pair<String, Map<String, String>>?,
+        startMs: Long,
+        endMs: Long,
+        audioDelayMs: Long,
+        audioStartMs: Long,
+        audioEndMs: Long,
+    ): String? {
+        val wantedDurationMs = audioEndMs - audioStartMs
+        Logger.log("Sentence audio: video $startMs-$endMs ms (audioDelay=${audioDelayMs}ms -> audio $audioStartMs-$audioEndMs ms)")
+
+        if (source != null &&
+            !source.first.startsWith("http://", ignoreCase = true) &&
+            !source.first.startsWith("https://", ignoreCase = true) &&
+            !source.first.startsWith("fd://", ignoreCase = true)
+        ) {
+            // For local files, seek directly with FFmpeg for exact audio-frame precision without dump-cache GOP snapping.
+            AnkiDroidExporter.extractSentenceAudio(
+                context = this,
+                mediaUrl = source.first,
+                headers = source.second,
+                startMs = audioStartMs,
+                endMs = audioEndMs,
+            )?.let { return it }
+        }
+
+        // For network streams, first cut from mpv's demuxer cache: instant, and avoids HLS key/TLS/cookie issues.
+        // Skip dump-cache if we know the cache doesn't extend past audioEndMs yet.
+        val curPos = playerManager.mpvView.currentPosition.value
+        val bufferedPos = playerManager.mpvView.bufferedPosition.value
+        val cacheLikelyCoversEnd = bufferedPos <= curPos || audioEndMs <= bufferedPos + 250L
+        if (cacheLikelyCoversEnd) {
+            val dump = java.io.File(cacheDir, "sentence_dump_${java.lang.System.currentTimeMillis()}.mkv")
+            try {
+                if (playerManager.mpvView.dumpCacheRange(audioStartMs, audioEndMs, dump.absolutePath)) {
+                    val trimRange = resolveDumpTrimRange(dump.absolutePath, audioStartMs, wantedDurationMs)
+                    if (trimRange != null) {
+                        AnkiDroidExporter.extractSentenceAudio(
+                            context = this,
+                            mediaUrl = dump.absolutePath,
+                            headers = emptyMap(),
+                            startMs = trimRange.first,
+                            endMs = trimRange.second,
+                        )?.let { return it }
+                    }
+                }
+            } finally {
+                dump.delete()
+            }
+        }
+        val (url, headers) = source ?: return null
         return AnkiDroidExporter.extractSentenceAudio(
             context = this,
             mediaUrl = url,
             headers = headers,
-            startMs = startMs,
-            endMs = endMs,
+            startMs = audioStartMs,
+            endMs = audioEndMs,
         )
     }
 
@@ -2150,7 +2255,15 @@ class MpvPlayerActivity : AppCompatActivity() {
             openSubtitleLookup()
             true
         }
-        autoMineController = AutoMineController(this, lifecycleScope, extractAudio = ::extractSentenceAudioClip)
+        autoMineController = AutoMineController(
+            context = this,
+            scope = lifecycleScope,
+            extractAudio = ::extractSentenceAudioClip,
+            resolvePriorCues = { beforeMs, currentSentence, maxLines, maxLookbackMs ->
+                subtitleManager.getPriorCues(beforeMs, currentSentence, maxLines, maxLookbackMs)
+                    .map { Triple(it.text, it.startMs, it.endMs) }
+            },
+        )
         autoMineEnabledState.value = PrefManager.getVal(PrefName.ImmersionAutoMineEnabled)
         annotationsEnabledState.value = PrefManager.getVal(PrefName.ImmersionAnnotationsEnabled)
         if (!PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleLookupEnabled)) return
@@ -2287,10 +2400,11 @@ class MpvPlayerActivity : AppCompatActivity() {
                     if (text.isNotBlank()) {
                         playerManager.mpvView.setNativeSubTransparentForOverlay(true)
                     }
+                    val posMs = playerManager.mpvView.currentPosition.value
                     autoMineController.onSubtitleLine(
                         sentence = text,
-                        positionMs = playerManager.mpvView.currentPosition.value,
-                        cueTiming = if (text.isNotBlank()) playerManager.mpvView.currentSubtitleTiming() else null,
+                        positionMs = posMs,
+                        cueTiming = resolveSubtitleCueTiming(text, posMs),
                         sourceTitle = buildCurrentMediaSourceLabel(),
                         captureFrame = ::captureCurrentVideoFrame,
                     )
@@ -2348,20 +2462,18 @@ class MpvPlayerActivity : AppCompatActivity() {
 
         val snap = !exactChar && PrefManager.getVal<Boolean>(PrefName.ImmersionSubtitleSnapToToken)
         val posMs = if (playerManager.isInitialized) playerManager.mpvView.currentPosition.value else 0L
+        val mediaKey = buildCurrentMediaSourceLabel().orEmpty()
+        val shotCacheKey = "$mediaKey|$sentence|${posMs / 1000L}"
+        val reusedShotPath = cachedSubtitleScreenshot
+            ?.takeIf { it.first == shotCacheKey && java.io.File(it.second).let { f -> f.exists() && f.length() > 0L } }
+            ?.second
 
-        captureCurrentVideoFrame { frame ->
+        val finishWithShot: (String?) -> Unit = { shotPath ->
             lifecycleScope.launch(Dispatchers.IO) {
-                val shotPath = if (frame != null) {
-                    try {
-                        AnkiDroidExporter.saveScreenshot(this@MpvPlayerActivity, frame)
-                    } finally {
-                        frame.recycle()
-                    }
-                } else null
                 val expanded = autoMineController.expandContextForManualMine(
                     sentence,
                     posMs,
-                    if (playerManager.isInitialized) playerManager.mpvView.currentSubtitleTiming() else null,
+                    resolveSubtitleCueTiming(sentence, posMs),
                 )
                 val sentenceOffsetShift = if (expanded.wasExpanded && expanded.sentence.endsWith(sentence)) {
                     expanded.sentence.length - sentence.length
@@ -2400,6 +2512,27 @@ class MpvPlayerActivity : AppCompatActivity() {
                         )
                     }
                 }
+            }
+        }
+
+        if (reusedShotPath != null) {
+            finishWithShot(reusedShotPath)
+            return
+        }
+
+        captureCurrentVideoFrame { frame ->
+            lifecycleScope.launch(Dispatchers.IO) {
+                val shotPath = if (frame != null) {
+                    try {
+                        AnkiDroidExporter.saveScreenshot(this@MpvPlayerActivity, frame)
+                    } finally {
+                        frame.recycle()
+                    }
+                } else null
+                if (shotPath != null) {
+                    cachedSubtitleScreenshot = shotCacheKey to shotPath
+                }
+                finishWithShot(shotPath)
             }
         }
     }

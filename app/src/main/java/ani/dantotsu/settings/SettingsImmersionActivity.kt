@@ -369,6 +369,20 @@ object ImmersionScreen : SettingsScreen(
                 ),
             ),
             switchRow(
+                key = PrefName.ImmersionAutoMineIncludeKatakana,
+                title = R.string.immersion_auto_mine_include_katakana,
+                summary = R.string.immersion_auto_mine_include_katakana_desc,
+                icon = R.drawable.ic_round_auto_awesome_24,
+                enabled = { PrefManager.getVal<Boolean>(PrefName.ImmersionAnnotationsEnabled) && PrefManager.getVal<Boolean>(PrefName.ImmersionAutoMineEnabled) },
+            ),
+            switchRow(
+                key = PrefName.ImmersionAutoMineIncludeHiragana,
+                title = R.string.immersion_auto_mine_include_hiragana,
+                summary = R.string.immersion_auto_mine_include_hiragana_desc,
+                icon = R.drawable.ic_round_auto_awesome_24,
+                enabled = { PrefManager.getVal<Boolean>(PrefName.ImmersionAnnotationsEnabled) && PrefManager.getVal<Boolean>(PrefName.ImmersionAutoMineEnabled) },
+            ),
+            switchRow(
                 key = PrefName.ImmersionAutoContextExpand,
                 title = R.string.immersion_auto_context_expand,
                 summary = R.string.immersion_auto_context_expand_desc,

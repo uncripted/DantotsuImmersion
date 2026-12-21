@@ -386,10 +386,35 @@ object JapaneseLookupEngine {
     }
 
     private fun isSeparator(ch: Char): Boolean = ch in punctuationChars && ch != 'ー'
-    private fun isHiragana(ch: Char): Boolean = ch in '\u3040'..'\u309F'
-    private fun isKatakana(ch: Char): Boolean = ch in '\u30A0'..'\u30FF'
+    internal fun isHiragana(ch: Char): Boolean = ch in '\u3040'..'\u309F'
+    internal fun isKatakana(ch: Char): Boolean =
+        ch in '\u30A1'..'\u30FA' || ch == 'ー' || ch in '\u30FD'..'\u30FF'
     internal fun isKanji(ch: Char): Boolean =
         ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF' || ch == '々'
+
+    fun hasKanji(word: String): Boolean = word.any { isKanji(it) }
+
+    fun isKatakanaOnly(word: String): Boolean {
+        val clean = word.trim()
+        if (clean.isEmpty()) return false
+        var hasLetter = false
+        for (ch in clean) {
+            if (!isKatakana(ch)) return false
+            if (ch != 'ー') hasLetter = true
+        }
+        return hasLetter
+    }
+
+    fun isHiraganaOnly(word: String): Boolean {
+        val clean = word.trim()
+        if (clean.isEmpty()) return false
+        var hasLetter = false
+        for (ch in clean) {
+            if (!isHiragana(ch) && ch != 'ー') return false
+            if (ch != 'ー') hasLetter = true
+        }
+        return hasLetter
+    }
 
     private fun lookupOffline(
         store: YomitanDictionaryStore,

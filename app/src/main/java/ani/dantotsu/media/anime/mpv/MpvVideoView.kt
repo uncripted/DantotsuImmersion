@@ -357,7 +357,9 @@ class MpvVideoView @JvmOverloads constructor(
         setSafe("alang", "jpn,ja,eng,en")
         setSafe("audio-channels", PrefManager.getVal<String>(PrefName.MpvAudioChannels).ifBlank { "auto-safe" })
         setSafe("audio-pitch-correction", if (PrefManager.getVal(PrefName.MpvAudioPitchCorrection)) "yes" else "no")
-        setSafe("audio-delay", (PrefManager.getVal<Int>(PrefName.MpvAudioDelay) / 1000.0).toString())
+        val audioDelaySec = PrefManager.getVal<Int>(PrefName.MpvAudioDelay) / 1000.0
+        setSafe("audio-delay", audioDelaySec.toString())
+        propCache["audio-delay"] = audioDelaySec
         val volMax = PrefManager.getVal<Int>(PrefName.MpvVolumeBoostCap).coerceIn(100, 200)
         setSafe("volume-max", volMax.toString())
         setSafe("volume", "100")
@@ -396,8 +398,12 @@ class MpvVideoView @JvmOverloads constructor(
         setOpt("sub-font-size", scaledSubFontSize.toString())
 
         setOpt("sub-ass-override", PrefManager.getVal<String>(PrefName.MpvSubAssOverride).ifBlank { "yes" })
-        setOpt("sub-delay", (PrefManager.getVal<Int>(PrefName.MpvSubDelay) / 1000.0).toString())
-        setOpt("sub-speed", PrefManager.getVal<Float>(PrefName.MpvSubSpeed).toString())
+        val subDelaySec = PrefManager.getVal<Int>(PrefName.MpvSubDelay) / 1000.0
+        val subSpeed = PrefManager.getVal<Float>(PrefName.MpvSubSpeed).toDouble()
+        setOpt("sub-delay", subDelaySec.toString())
+        setOpt("sub-speed", subSpeed.toString())
+        propCache["sub-delay"] = subDelaySec
+        propCache["sub-speed"] = subSpeed
         setOpt("secondary-sub-delay", (PrefManager.getVal<Int>(PrefName.MpvSubSecondaryDelay) / 1000.0).toString())
 
         val subAlpha = PrefManager.getVal<Float>(PrefName.SubAlpha).coerceIn(0.05f, 1.0f)
@@ -482,6 +488,9 @@ class MpvVideoView @JvmOverloads constructor(
             "track-list" to MPV.mpvFormat.MPV_FORMAT_NODE,
             "sid" to MPV.mpvFormat.MPV_FORMAT_STRING,
             "sub-text" to MPV.mpvFormat.MPV_FORMAT_STRING,
+            "sub-delay" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "sub-speed" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "audio-delay" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
             "aid" to MPV.mpvFormat.MPV_FORMAT_STRING,
             "vid" to MPV.mpvFormat.MPV_FORMAT_STRING,
             "eof-reached" to MPV.mpvFormat.MPV_FORMAT_FLAG,
@@ -983,9 +992,30 @@ class MpvVideoView @JvmOverloads constructor(
         return url to withAgent
     }
 
+    fun getSubtitleDelayMs(): Long {
+        val sec = cachedDouble("sub-delay")
+            ?: runCatching { mpv?.getPropertyDouble("sub-delay") }.getOrNull()
+            ?: (PrefManager.getVal<Int>(PrefName.MpvSubDelay) / 1000.0)
+        return kotlin.math.round(sec * 1000.0).toLong()
+    }
+
+    fun getSubtitleSpeed(): Double {
+        val speed = cachedDouble("sub-speed")
+            ?: runCatching { mpv?.getPropertyDouble("sub-speed") }.getOrNull()
+            ?: PrefManager.getVal<Float>(PrefName.MpvSubSpeed).toDouble()
+        return speed.takeIf { it > 0.0 } ?: 1.0
+    }
+
+    fun getAudioDelayMs(): Long {
+        val sec = cachedDouble("audio-delay")
+            ?: runCatching { mpv?.getPropertyDouble("audio-delay") }.getOrNull()
+            ?: (PrefManager.getVal<Int>(PrefName.MpvAudioDelay) / 1000.0)
+        return kotlin.math.round(sec * 1000.0).toLong()
+    }
+
     /**
-     * Start and end of the subtitle line on screen, from the subtitle file itself (with the subtitle
-     * delay applied), or null when no line is shown. Exact, unlike the time a line was first seen.
+     * Start and end of the subtitle line on screen in the video timeline (ms), derived from mpv's
+     * raw `sub-start`/`sub-end` properties with `sub-speed` and `sub-delay` applied.
      */
     fun currentSubtitleTiming(): Pair<Long, Long>? {
         if (!isInitialized || isShutdown.get()) return null
@@ -993,7 +1023,14 @@ class MpvVideoView @JvmOverloads constructor(
         return runCatching {
             val start = m.getPropertyDouble("sub-start") ?: return null
             val end = m.getPropertyDouble("sub-end") ?: return null
-            if (end <= start) null else (start * 1000.0).toLong().coerceAtLeast(0L) to (end * 1000.0).toLong()
+            if (end <= start) return null
+            val subDelaySec = cachedDouble("sub-delay")
+                ?: m.getPropertyDouble("sub-delay")
+                ?: (PrefManager.getVal<Int>(PrefName.MpvSubDelay) / 1000.0)
+            val subSpeed = getSubtitleSpeed()
+            val startMs = kotlin.math.round((start * subSpeed + subDelaySec) * 1000.0).toLong().coerceAtLeast(0L)
+            val endMs = kotlin.math.round((end * subSpeed + subDelaySec) * 1000.0).toLong()
+            if (endMs <= startMs) null else startMs to endMs
         }.getOrNull()
     }
 
@@ -1109,11 +1146,13 @@ class MpvVideoView @JvmOverloads constructor(
     }
 
     fun setSubDelaySeconds(seconds: Double) {
+        propCache["sub-delay"] = seconds
         if (!isInitialized || isShutdown.get()) return
         mpv?.setPropertyDouble("sub-delay", seconds)
     }
 
     fun setAudioDelaySeconds(seconds: Double) {
+        propCache["audio-delay"] = seconds
         if (!isInitialized || isShutdown.get()) return
         mpv?.setPropertyDouble("audio-delay", seconds)
     }
@@ -1205,7 +1244,9 @@ class MpvVideoView @JvmOverloads constructor(
         m.setPropertyDouble("gamma", PrefManager.getVal<Int>(PrefName.MpvGamma).toDouble())
         m.setPropertyDouble("hue", PrefManager.getVal<Int>(PrefName.MpvHue).toDouble())
         m.setPropertyString("audio-channels", PrefManager.getVal<String>(PrefName.MpvAudioChannels).ifBlank { "auto-safe" })
-        m.setPropertyDouble("audio-delay", PrefManager.getVal<Int>(PrefName.MpvAudioDelay) / 1000.0)
+        val audioDelaySec = PrefManager.getVal<Int>(PrefName.MpvAudioDelay) / 1000.0
+        m.setPropertyDouble("audio-delay", audioDelaySec)
+        propCache["audio-delay"] = audioDelaySec
     }
 
     fun handleKeyEvent(event: KeyEvent): Boolean {

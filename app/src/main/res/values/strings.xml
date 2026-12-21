@@ -1868,6 +1868,10 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="immersion_auto_mine_max_unknowns_desc">Mine sentences containing up to this many unknown words together</string>
     <string name="immersion_auto_mine_max_freq">Auto-mine rarity threshold</string>
     <string name="immersion_auto_mine_max_freq_desc">Skip ultra-niche words rarer than this frequency rank</string>
+    <string name="immersion_auto_mine_include_katakana">Auto-mine katakana-only words</string>
+    <string name="immersion_auto_mine_include_katakana_desc">Include words written only in katakana (such as loanwords and names) when auto-mining</string>
+    <string name="immersion_auto_mine_include_hiragana">Auto-mine hiragana-only words</string>
+    <string name="immersion_auto_mine_include_hiragana_desc">Include words written only in hiragana when auto-mining (kanji words always stay active)</string>
     <string name="immersion_known_decks">Known-words source decks</string>
     <string name="immersion_known_decks_desc">Choose which AnkiDroid decks supply known words (independent of mining deck)</string>
     <string name="immersion_known_decks_all">All decks</string>

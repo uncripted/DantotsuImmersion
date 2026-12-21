@@ -410,6 +410,8 @@ enum class PrefName(val data: Pref) {
     ImmersionAutoMineEnabled(Pref(Location.Player, Boolean::class, false)),
     ImmersionAutoMineMaxUnknowns(Pref(Location.Player, Int::class, 2)),
     ImmersionAutoMineMaxFreq(Pref(Location.Player, Int::class, 50000)),
+    ImmersionAutoMineIncludeKatakana(Pref(Location.Player, Boolean::class, true)),
+    ImmersionAutoMineIncludeHiragana(Pref(Location.Player, Boolean::class, true)),
     ImmersionAutoContextExpand(Pref(Location.General, Boolean::class, true)),
     ImmersionContextMinChars(Pref(Location.General, Int::class, 12)),
     ImmersionContextMaxLines(Pref(Location.General, Int::class, 3)),
