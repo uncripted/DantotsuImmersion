@@ -11,8 +11,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.saveable.rememberSaveable
 import android.os.Bundle
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.BorderStroke
@@ -52,15 +54,25 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.platform.rememberNestedScrollInteropConnection
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.runtime.SideEffect
 import androidx.core.view.ViewCompat
 import androidx.core.view.doOnLayout
 import ani.dantotsu.BottomSheetDialogFragment
 import ani.dantotsu.loadImage
 import ani.dantotsu.ui.theme.DantotsuTheme
+import com.google.android.material.bottomsheet.BottomSheetBehavior
 
 /** A bottom sheet fragment whose content is Compose. Subclasses only write [Content]. */
 abstract class ComposeBottomSheetFragment : BottomSheetDialogFragment() {
@@ -71,23 +83,310 @@ abstract class ComposeBottomSheetFragment : BottomSheetDialogFragment() {
      */
     protected open val opensOverImmersiveScreen: Boolean get() = false
 
+    private var sheetGuardAttached = false
+    private val gestureState = SheetGestureState()
+
     override fun onStart() {
         super.onStart()
-        if (!opensOverImmersiveScreen) return
-        dialog?.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+        val sheet = dialog?.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet) ?: return
+        if (opensOverImmersiveScreen) {
             // the behaviour installs the callback during the first layout, so remove it after that
-            ?.doOnLayout { ViewCompat.setWindowInsetsAnimationCallback(it, null) }
+            sheet.doOnLayout { ViewCompat.setWindowInsetsAnimationCallback(it, null) }
+        }
+        val behavior = runCatching { BottomSheetBehavior.from(sheet) }.getOrNull() ?: return
+        val density = resources.displayMetrics.density
+        behavior.significantVelocityThreshold = (600f * density).toInt().coerceAtLeast(1400)
+        behavior.hideFriction = 0.05f
+        if (!sheetGuardAttached) {
+            sheetGuardAttached = true
+            behavior.addBottomSheetCallback(SheetDismissThresholdCallback(behavior, density))
+        }
+    }
+
+    override fun onDestroyView() {
+        sheetGuardAttached = false
+        super.onDestroyView()
     }
 
     /** The sheet in Compose. Sheets built from views override [onCreateView] instead. */
     @Composable
     open fun Content() {}
 
-    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View =
-        ComposeView(requireContext()).apply {
+    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
+        val ctx = requireContext()
+        val handleZonePx = (64f * resources.displayMetrics.density).toInt()
+        val composeView = ComposeView(ctx).apply {
+            // Keep ComposeView itself non-nested-scrolling so BottomSheetBehavior.findScrollingChild
+            // binds directly to the inner AndroidComposeView that NestedScrollInteropConnection uses.
+            isNestedScrollingEnabled = false
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-            setContent { DantotsuTheme { this@ComposeBottomSheetFragment.Content() } }
+            setContent {
+                DantotsuTheme {
+                    val hostView = LocalView.current
+                    SideEffect { hostView.isNestedScrollingEnabled = true }
+                    val interop = rememberNestedScrollInteropConnection(hostView)
+                    val density = LocalDensity.current
+                    val pullDeadZonePx = with(density) { 40.dp.toPx() }
+                    val bridge = remember(interop, pullDeadZonePx) {
+                        SheetNestedScrollBridge(
+                            interop = interop,
+                            gestureState = gestureState,
+                            pullDeadZonePx = pullDeadZonePx,
+                            isSheetExpanded = {
+                                val sheet = dialog?.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+                                val state = sheet?.let { runCatching { BottomSheetBehavior.from(it).state }.getOrNull() }
+                                state == null || state == BottomSheetBehavior.STATE_EXPANDED
+                            },
+                        )
+                    }
+                    Box(Modifier.fillMaxWidth().nestedScroll(bridge)) {
+                        this@ComposeBottomSheetFragment.Content()
+                    }
+                }
+            }
         }
+        return SheetTouchHost(
+            context = ctx,
+            handleZonePx = handleZonePx,
+            gestureState = gestureState,
+            getSheetView = { dialog?.findViewById(com.google.android.material.R.id.design_bottom_sheet) },
+            onDismiss = { dismissAllowingStateLoss() },
+        ).apply {
+            addView(
+                composeView,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+        }
+    }
+}
+
+private class SheetGestureState {
+    var scrolledContentInGesture: Boolean = false
+    var pullDownDeadZonePx: Float = 0f
+    var draggedSheetPx: Float = 0f
+    var forwardedToInterop: Boolean = false
+
+    fun reset() {
+        scrolledContentInGesture = false
+        pullDownDeadZonePx = 0f
+        draggedSheetPx = 0f
+        forwardedToInterop = false
+    }
+}
+
+/**
+ * Prevents BottomSheetBehavior's ViewDragHelper from intercepting upward scrolls inside the sheet body,
+ * while making the top handle/header bar smoothly draggable with a deliberate dismiss threshold
+ * (since AndroidComposeView covers the entire sheet and otherwise stops BottomSheetBehavior from
+ * dragging the header directly).
+ */
+private class SheetTouchHost(
+    context: Context,
+    private val handleZonePx: Int,
+    private val gestureState: SheetGestureState,
+    private val getSheetView: () -> View?,
+    private val onDismiss: () -> Unit,
+) : FrameLayout(context) {
+    private val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+    private val density = context.resources.displayMetrics.density
+    private var inHeader = false
+    private var draggingHeader = false
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var lastRawY = 0f
+    private var lastEventTimeMs = 0L
+    private var velocityY = 0f
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                gestureState.reset()
+                inHeader = ev.y <= handleZonePx
+                draggingHeader = false
+                downRawX = ev.rawX
+                downRawY = ev.rawY
+                lastRawY = ev.rawY
+                lastEventTimeMs = ev.eventTime
+                velocityY = 0f
+                if (!inHeader) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                } else {
+                    super.dispatchTouchEvent(ev)
+                    // Keep receiving ACTION_MOVE/ACTION_UP even when dragging empty header/pill space.
+                    return true
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (inHeader) {
+                    val dy = ev.rawY - downRawY
+                    val dx = ev.rawX - downRawX
+                    if (!draggingHeader && dy > touchSlop && dy > kotlin.math.abs(dx)) {
+                        draggingHeader = true
+                        // Cancel any pending button press in the header so dragging doesn't click it.
+                        val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                        super.dispatchTouchEvent(cancel)
+                        cancel.recycle()
+                    }
+                    if (draggingHeader) {
+                        val dtSec = (ev.eventTime - lastEventTimeMs) / 1000f
+                        if (dtSec > 0.004f) {
+                            velocityY = (ev.rawY - lastRawY) / dtSec
+                        }
+                        lastRawY = ev.rawY
+                        lastEventTimeMs = ev.eventTime
+                        getSheetView()?.translationY = dy.coerceAtLeast(0f)
+                        return true
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (draggingHeader) {
+                    draggingHeader = false
+                    inHeader = false
+                    val sheet = getSheetView()
+                    if (sheet != null) {
+                        val draggedPx = sheet.translationY.coerceAtLeast(0f)
+                        val minDismissPx = (sheet.height * 0.28f).coerceIn(72f * density, 220f * density)
+                        val fastFling = ev.actionMasked == MotionEvent.ACTION_UP &&
+                            velocityY > 1500f * density && draggedPx > 48f * density
+                        if (ev.actionMasked == MotionEvent.ACTION_UP && (draggedPx >= minDismissPx || fastFling)) {
+                            sheet.animate()
+                                .translationY(sheet.height.toFloat())
+                                .setDuration(180L)
+                                .withEndAction { onDismiss() }
+                                .start()
+                        } else {
+                            sheet.animate().translationY(0f).setDuration(180L).start()
+                        }
+                    }
+                    return true
+                }
+                inHeader = false
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+}
+
+/**
+ * Gives Compose scrollables (LazyColumn / verticalScroll) first priority on downward finger swipes
+ * (scrolling UP), and only forwards pull-to-dismiss to BottomSheetBehavior after a fresh drag starts
+ * at the very top of the list and clears [pullDeadZonePx].
+ */
+private class SheetNestedScrollBridge(
+    private val interop: NestedScrollConnection,
+    private val gestureState: SheetGestureState,
+    private val pullDeadZonePx: Float,
+    private val isSheetExpanded: () -> Boolean,
+) : NestedScrollConnection {
+
+    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+        if (source != NestedScrollSource.UserInput) return Offset.Zero
+        if (available.y < 0f) {
+            // Finger moving UP: return sheet toward expanded if we pulled it down or it isn't expanded yet.
+            if (gestureState.draggedSheetPx > 0f || !isSheetExpanded()) {
+                gestureState.forwardedToInterop = true
+                val consumed = interop.onPreScroll(available, source)
+                gestureState.draggedSheetPx = (gestureState.draggedSheetPx + available.y).coerceAtLeast(0f)
+                return consumed
+            }
+        }
+        // Finger moving DOWN (available.y > 0f): never let BottomSheetBehavior steal upward list scrolling.
+        return Offset.Zero
+    }
+
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+        if (source != NestedScrollSource.UserInput) return Offset.Zero
+        if (kotlin.math.abs(consumed.y) > 0.5f) {
+            gestureState.scrolledContentInGesture = true
+            return Offset.Zero
+        }
+        // Only start dragging the sheet down on a fresh pull at the very top past the dead-zone.
+        if (!gestureState.scrolledContentInGesture && available.y > 0f) {
+            val prev = gestureState.pullDownDeadZonePx
+            val next = prev + available.y
+            gestureState.pullDownDeadZonePx = next
+            if (next > pullDeadZonePx) {
+                val excessY = if (prev >= pullDeadZonePx) available.y else (next - pullDeadZonePx)
+                gestureState.forwardedToInterop = true
+                gestureState.draggedSheetPx += excessY
+                return interop.onPreScroll(Offset(0f, excessY), source)
+            }
+        }
+        return Offset.Zero
+    }
+
+    override suspend fun onPreFling(available: Velocity): Velocity {
+        if (gestureState.draggedSheetPx <= 0f) return Velocity.Zero
+        return interop.onPreFling(available)
+    }
+
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+        if (!gestureState.forwardedToInterop) return Velocity.Zero
+        gestureState.forwardedToInterop = false
+        return interop.onPostFling(consumed, available)
+    }
+}
+
+/**
+ * Enforces a deliberate downward drag/fling closing threshold even when `skipCollapsed = true`
+ * (Material's BottomSheetBehavior.shouldHide unconditionally returns true when skipCollapsed is set).
+ */
+private class SheetDismissThresholdCallback(
+    private val behavior: BottomSheetBehavior<View>,
+    private val density: Float,
+) : BottomSheetBehavior.BottomSheetCallback() {
+
+    private var lastStableState: Int = BottomSheetBehavior.STATE_EXPANDED
+    private var wasDragging: Boolean = false
+    private var dragStartTop: Int = 0
+    private var lastTop: Int = 0
+    private var lastTopTimeNs: Long = 0L
+    private var lastVelocityPxPerSec: Float = 0f
+
+    override fun onStateChanged(bottomSheet: View, newState: Int) {
+        when (newState) {
+            BottomSheetBehavior.STATE_DRAGGING -> {
+                wasDragging = true
+                dragStartTop = bottomSheet.top
+                lastTop = bottomSheet.top
+                lastTopTimeNs = System.nanoTime()
+                lastVelocityPxPerSec = 0f
+            }
+            BottomSheetBehavior.STATE_SETTLING -> {
+                if (wasDragging) {
+                    wasDragging = false
+                    val draggedDownPx = (bottomSheet.top - dragStartTop).coerceAtLeast(0)
+                    val minDismissPx = (bottomSheet.height * 0.32f).coerceIn(72f * density, 220f * density)
+                    val fastDownwardFling = lastVelocityPxPerSec > 1800f * density && draggedDownPx > 48f * density
+                    if (draggedDownPx > 0 && draggedDownPx < minDismissPx && !fastDownwardFling) {
+                        behavior.state = lastStableState
+                    }
+                }
+            }
+            BottomSheetBehavior.STATE_EXPANDED,
+            BottomSheetBehavior.STATE_COLLAPSED,
+            BottomSheetBehavior.STATE_HALF_EXPANDED -> {
+                lastStableState = newState
+                wasDragging = false
+            }
+            BottomSheetBehavior.STATE_HIDDEN -> {
+                wasDragging = false
+            }
+        }
+    }
+
+    override fun onSlide(bottomSheet: View, slideOffset: Float) {
+        if (!wasDragging) return
+        val now = System.nanoTime()
+        val dtSec = (now - lastTopTimeNs) / 1_000_000_000f
+        val curTop = bottomSheet.top
+        if (dtSec > 0.004f) {
+            lastVelocityPxPerSec = (curTop - lastTop) / dtSec
+            lastTop = curTop
+            lastTopTimeNs = now
+        }
+    }
 }
 
 /** Compose content to place inside a sheet that is otherwise built from views. */
