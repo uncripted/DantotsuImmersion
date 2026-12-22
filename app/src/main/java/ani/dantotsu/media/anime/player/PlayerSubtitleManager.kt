@@ -272,7 +272,7 @@ class PlayerSubtitleManager(
 
         private val LOOPBACK = setOf("127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0")
         private const val CUE_SEARCH_MARGIN_MS = 4_000L
-        private val SUB_TAG_REGEX = Regex("""\{[^}]*}|<[^>]+>""")
+        private val SUB_TAG_REGEX = Regex("""\{[^}]*\}|<[^>]+>""")
         private val ASS_DRAWING_REGEX = Regex("""\{\\[^}]*p[1-9]""")
         private val ASS_TIME_REGEX = Regex("""(\d+):(\d{2}):(\d{2})[.,](\d{1,3})""")
         private val SRT_VTT_TIMING_REGEX = Regex(
